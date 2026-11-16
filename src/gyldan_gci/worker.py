@@ -214,6 +214,11 @@ def execute(request, result):
         (lock / 'owner.json').write_text(json.dumps({'pid': os.getpid(), 'host': platform.node(),
                                                    'started': time.time()}), encoding='utf-8')
         source = stage_source(cache, request['snapshot'])
+        if request.get('project'):
+            # A collection: its repositories sit side by side; build the project's.
+            source = safe_path(source, request['project'])
+            if not (source / 'CMakeLists.txt').is_file():
+                raise ValueError('The collection project has no CMakeLists.txt: ' + request['project'])
         result['snapshot'] = request['snapshot']
         result['presets'] = []
         for preset in target.get('presets', ['debug', 'release']):
@@ -223,6 +228,8 @@ def execute(request, result):
             args = [cmake, '--preset', preset, '-S', source, '-B', build,
                     '-DCMAKE_CXX_STANDARD=23', '-DCMAKE_CXX_EXTENSIONS=OFF']
             args += target.get('configure_args', [])
+            if (source / '_gci_deps').is_dir():
+                args.append('-DGYLDAN_DEPENDENCY_ROOT=' + str(source / '_gci_deps'))
             command(args, source, env, deadline)
             metadata = compiler_metadata(build)
             emit('COMPILER ' + json.dumps(metadata))

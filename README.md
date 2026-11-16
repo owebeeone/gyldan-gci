@@ -89,6 +89,7 @@ Other useful invocations:
 
 ```console
 gyldan-gci --repo ../gyldan-key-encoding --parallel
+gyldan-gci --repo gyldan-query --repo gyldan-base --repo gyldan-key-encoding   # a collection
 gyldan-gci probe --platforms rpi,win-x86,macos-arm
 gyldan-gci list
 gyldan-gci --dry-run
@@ -140,8 +141,45 @@ or configuration errors.
 The snapshot is captured once before dispatch. Do not edit source during capture:
 per-file changes during a read are detected, but this is not a filesystem-wide
 atomic snapshot. The selected repo must be independently configurable; external
-workspace member dependencies are not implicitly copied. Installed dependencies
-or an explicit future dependency bundle are required for such projects.
+workspace member dependencies are not implicitly copied. Prefer installed
+packages; use repeatable `--dependency NAME=PATH` arguments when testing current
+working changes in dependent members:
+
+```console
+gyldan-gci --repo gyldan-store --dependency gyldan-base=gyldan-base --dependency gyldan-testing=gyldan-testing --platforms rpi,win-x86,win-x86-magenta,macos-arm,macos-x86,wsl-gcc,wsl-clang --parallel
+```
+
+Each explicitly named dependency uses the same Git-listed working-source
+snapshot rules and exclusions, including exclusion of scratch directories.
+The combined manifest is verified on every worker. Dependencies live only in
+the owned source cache's `_gci_deps/NAME` directory; CMake receives that directory
+as `GYLDAN_DEPENDENCY_ROOT`. A project must explicitly resolve its CMake packages
+from that root. This does not recursively infer or download dependencies.
+
+### A collection of repositories
+
+A project that finds its workspace members as sibling directories, as they sit
+in a GWZ workspace, is sent with them as a collection: give `--repo` once for
+each repository.
+
+```console
+gyldan-gci --repo gyldan-query --repo gyldan-base --repo gyldan-key-encoding --parallel
+```
+
+Each repository is snapshotted by the same rules and goes into the source tree
+under its own directory name, so they arrive side by side: `gyldan-query/`,
+`gyldan-base/`, `gyldan-key-encoding/`. The project built is the first `--repo`,
+or the one named with `--project NAME`; only it needs a `CMakeLists.txt`, and
+CMake configures in its directory, where `../gyldan-base` resolves. The order of
+the other repositories does not matter. Two repositories with the same directory
+name, or one inside another, are refused. `--dependency` still works with a
+collection and places its trees under the project's `_gci_deps/NAME`.
+
+A collection has its own cache on each worker, named after the project and the
+set of repositories (`gyldan-query.with-598bb5e0`), so it never churns the
+project's single-repository cache or another collection's. One `--repo`, or
+none, behaves exactly as before: the same snapshot, hash and cache. The summary
+of a collection run records the project and every member.
 
 Cache locks prevent simultaneous runs from changing the same platform's source
 and build tree. An interrupted process may leave a lock; check the recorded PID

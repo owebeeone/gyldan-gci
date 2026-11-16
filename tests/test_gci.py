@@ -113,6 +113,21 @@ class SnapshotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gci.launch_command({'host': '-oProxyCommand=bad'}, b'pass', {})
 
+    def test_dependency_bundle_preserves_working_sources_and_exclusions(self):
+        dependency = self.root / 'dependency'
+        dependency.mkdir()
+        subprocess.run(['git', 'init', '-q', str(dependency)], check=True)
+        (dependency / 'CMakeLists.txt').write_text('project(dependency)', encoding='utf-8')
+        (dependency / 'header.h').write_text('uncommitted header', encoding='utf-8')
+        (dependency / 'scratch').mkdir()
+        (dependency / 'scratch/secret').write_text('reference only', encoding='utf-8')
+        archive = self.root / 'bundle.tar.gz'
+        first = gci.snapshot_bundle(self.repo, archive, {'dependency': dependency})
+        with tarfile.open(archive) as bundle:
+            self.assertEqual(bundle.extractfile('source/_gci_deps/dependency/header.h').read(), b'uncommitted header')
+            self.assertNotIn('source/_gci_deps/dependency/scratch/secret', bundle.getnames())
+        self.assertEqual(first, gci.snapshot_bundle(self.repo, archive, {'dependency': dependency}))
+
     def test_platform_resolution_selects_explicit_toolchain_and_separate_login(self):
         config = {'platforms': {'rpi': {
             'host': 'pi.example', 'login': {'user': 'builder', 'port': 2222},
@@ -169,6 +184,143 @@ class SnapshotTests(unittest.TestCase):
                 mock.patch('sys.stderr', new_callable=io.StringIO), self.assertRaises(SystemExit) as caught:
             gci.main()
         self.assertEqual(caught.exception.code, 2)
+
+
+class CollectionTests(unittest.TestCase):
+    """Several repositories sent side by side, as they sit in a workspace."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.app = self.make_repo('app', {'CMakeLists.txt': 'project(app)', 'main.cpp': 'uncommitted main'})
+        self.lib = self.make_repo('lib', {'CMakeLists.txt': 'project(lib)', 'lib.h': 'uncommitted header',
+                                          'scratch/reference.cpp': 'reference only', 'build/output': 'binary'})
+        self.docs = self.make_repo('docs', {'README.md': 'no CMake here'})
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def make_repo(self, name, files):
+        repo = self.root / name
+        repo.mkdir()
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        for relative, text in files.items():
+            path = repo / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding='utf-8')
+        return repo
+
+    def test_repositories_sit_side_by_side_under_their_names(self):
+        project, members = gci.collection_members([self.app, self.lib, self.docs])
+        self.assertEqual(project, 'app')
+        archive = self.root / 'collection.tar.gz'
+        digest, count = gci.snapshot_collection(project, members, archive)
+        with tarfile.open(archive) as bundle:
+            names = bundle.getnames()
+            self.assertEqual(bundle.extractfile('source/app/main.cpp').read(), b'uncommitted main')
+            self.assertEqual(bundle.extractfile('source/lib/lib.h').read(), b'uncommitted header')
+            self.assertIn('source/docs/README.md', names)
+            self.assertFalse(any('/scratch/' in n or '/build/' in n for n in names))
+            self.assertEqual(count, len(names) - 1)
+        self.assertEqual(gci.snapshot_collection(project, members, self.root / 'again.tar.gz'), (digest, count))
+        # The order the repositories are given in does not change the snapshot.
+        _, reordered = gci.collection_members([self.docs, self.lib, self.app], 'app')
+        self.assertEqual(gci.snapshot_collection('app', reordered, self.root / 'reordered.tar.gz'), (digest, count))
+
+    def test_only_the_project_needs_a_cmakelists(self):
+        project, members = gci.collection_members([self.app, self.docs])
+        gci.snapshot_collection(project, members, self.root / 'ok.tar.gz')
+        project, members = gci.collection_members([self.app, self.docs], 'docs')
+        with self.assertRaises(ValueError):
+            gci.snapshot_collection(project, members, self.root / 'bad.tar.gz')
+
+    def test_project_selection_and_refusals(self):
+        self.assertEqual(gci.collection_members([self.app, self.lib], 'lib')[0], 'lib')
+        with self.assertRaises(ValueError):
+            gci.collection_members([self.app, self.lib], 'missing')
+        other_app = self.root / 'elsewhere'
+        other_app.mkdir()
+        same_name = self.make_repo('elsewhere/app', {'CMakeLists.txt': 'project(app)'})
+        with self.assertRaises(ValueError):
+            gci.collection_members([self.app, same_name])
+        nested = self.make_repo('app/vendor', {'CMakeLists.txt': 'project(vendor)'})
+        with self.assertRaises(ValueError):
+            gci.collection_members([self.app, nested])
+        with self.assertRaises(ValueError):
+            gci.collection_members([])
+
+    def test_a_collection_has_its_own_cache(self):
+        _, single = gci.collection_members([self.app])
+        _, pair = gci.collection_members([self.app, self.lib])
+        _, three = gci.collection_members([self.app, self.lib, self.docs])
+        names = {gci.collection_cache_name('app', single), gci.collection_cache_name('app', pair),
+                 gci.collection_cache_name('app', three)}
+        self.assertEqual(len(names), 3)
+        self.assertEqual(gci.collection_cache_name('app', single), 'app')
+        for name in names:
+            gci.safe_name(name)
+
+    def test_dependencies_go_under_the_project(self):
+        project, members = gci.collection_members([self.app, self.docs])
+        archive = self.root / 'with-deps.tar.gz'
+        gci.snapshot_collection(project, members, archive, {'lib': self.lib})
+        with tarfile.open(archive) as bundle:
+            self.assertEqual(bundle.extractfile('source/app/_gci_deps/lib/lib.h').read(), b'uncommitted header')
+        with self.assertRaises(ValueError):
+            gci.snapshot_collection(project, members, archive, {'docs': self.docs})
+
+    def test_worker_stages_every_repository(self):
+        project, members = gci.collection_members([self.app, self.lib])
+        archive = self.root / 'collection.tar.gz'
+        digest, _ = gci.snapshot_collection(project, members, archive)
+        code = (SCRIPTS / 'worker.py').read_text(encoding='utf-8').split("if __name__ == '__main__':")[0]
+        code += ('\ncache=Path(sys.argv[1]); cache.mkdir(); source=stage_source(cache,sys.argv[2]); '
+                 'print(safe_path(source, sys.argv[3]))\n')
+        cache = self.root / 'cache'
+        with archive.open('rb') as source:
+            result = subprocess.run([sys.executable, '-c', code, str(cache), digest, project], stdin=source,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual((cache / 'source/lib/lib.h').read_text(encoding='utf-8'), 'uncommitted header')
+        self.assertTrue((cache / 'source/app/CMakeLists.txt').is_file())
+        self.assertEqual(Path(result.stdout.decode().strip().splitlines()[-1]), (cache / 'source/app').resolve())
+
+    def run_main(self, argv):
+        config = {'reports': str(self.root / 'reports'), 'platforms': {'a': {
+            'transport': 'local', 'environment': {
+                'system': 'Linux', 'host_arch': 'x86_64', 'target_arch': 'x86_64', 'generator': 'Ninja',
+                'compiler': {'id': 'GNU', 'cxx': '/usr/bin/g++', 'major': 14}}}}}
+        requests = []
+        def run(target, worker, request, *args):
+            requests.append(request)
+            return {'target': target['name'], 'status': 'passed'}
+        with mock.patch.object(sys, 'argv', ['gyldan-gci', *argv]), \
+                mock.patch.object(gci, 'read_config', return_value=config), \
+                mock.patch.object(gci, 'run_target', side_effect=run), mock.patch('sys.stdout', new_callable=io.StringIO):
+            code = gci.main()
+        return code, requests
+
+    def test_main_sends_a_collection_and_names_the_project(self):
+        code, requests = self.run_main(['--repo', str(self.lib), '--repo', str(self.app), '--project', 'app'])
+        self.assertEqual(code, 0)
+        self.assertEqual(requests[0]['project'], 'app')
+        self.assertTrue(requests[0]['repository'].startswith('app.with-'))
+        summary = json.loads(next((self.root / 'reports').glob('*/summary.json')).read_text())
+        self.assertEqual(summary['members'], ['app', 'lib'])
+        self.assertEqual(summary['project'], 'app')
+
+    def test_main_with_one_repository_is_unchanged(self):
+        code, requests = self.run_main(['--repo', str(self.app)])
+        self.assertEqual(code, 0)
+        self.assertNotIn('project', requests[0])
+        self.assertEqual(requests[0]['repository'], 'app')
+        archive = self.root / 'single.tar.gz'
+        self.assertEqual(requests[0]['snapshot'], gci.snapshot(self.app, archive)[0])
+
+    def test_project_needs_a_collection(self):
+        with mock.patch('sys.stderr', new_callable=io.StringIO):
+            with self.assertRaises(ValueError):
+                self.run_main(['--repo', str(self.app), '--project', 'app'])
 
 
 if __name__ == '__main__':

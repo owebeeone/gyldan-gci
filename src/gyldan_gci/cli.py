@@ -21,7 +21,7 @@ import tempfile
 import time
 
 EXCLUDED = {'.git', 'scratch', 'build', 'dist', 'node_modules', '__pycache__',
-            '.venv', '.pytest_cache', '.gci'}
+            '.venv', '.pytest_cache', '.gci', '_gci_deps'}
 RESULT_PREFIX = 'GCI_RESULT='
 
 
@@ -48,7 +48,7 @@ def safe_name(value):
     return value
 
 
-def snapshot(repo, output):
+def snapshot(repo, output, require_cmake=True):
     """Capture working bytes once, including untracked non-ignored files; no Git mutation."""
     listed = subprocess.run(['git', '-C', str(repo), 'ls-files', '-z', '--cached',
                              '--others', '--exclude-standard'], check=True, stdout=subprocess.PIPE).stdout
@@ -95,8 +95,97 @@ def snapshot(repo, output):
                 info = tarfile.TarInfo('manifest.json')
                 info.size, info.mtime = len(payload), 0
                 archive.addfile(info, io.BytesIO(payload))
-    if 'CMakeLists.txt' not in manifest:
-        raise ValueError('Selected repository does not yet contain a CMakeLists.txt')
+    if require_cmake and 'CMakeLists.txt' not in manifest:
+        raise ValueError('Selected repository does not yet contain a CMakeLists.txt: ' + str(repo))
+    return hashlib.sha256(payload).hexdigest(), len(manifest)
+
+
+def snapshot_bundle(repo, output, dependencies):
+    """Explicitly bundle sibling working sources; never populate a repo's scratch tree."""
+    if not dependencies:
+        return snapshot(repo, output)
+    parts = [('', repo, True)]
+    for name, path in sorted(dependencies.items()):
+        safe_name(name)
+        if path.resolve() == repo.resolve():
+            raise ValueError('A project cannot be its own dependency')
+        parts.append(('_gci_deps/' + name + '/', path.resolve(), True))
+    return combine_snapshots(parts, output)
+
+
+def collection_members(repos, project=None):
+    """Name each repository of a collection by its directory, the project first.
+
+    The names are the directories the repositories have in the snapshot, side
+    by side, as they sit in a workspace. The project is the one built: the one
+    named by `project`, or else the first given."""
+    members = {}
+    for path in repos:
+        resolved = path.resolve()
+        name = safe_name(resolved.name)
+        if name in members:
+            raise ValueError('Two repositories in a collection share the directory name ' + name)
+        for other in members.values():
+            if resolved.is_relative_to(other) or other.is_relative_to(resolved):
+                raise ValueError('Repositories in a collection must not contain one another: ' + name)
+        members[name] = resolved
+    if not members:
+        raise ValueError('A collection needs at least one repository')
+    chosen = project if project is not None else next(iter(members))
+    if chosen not in members:
+        raise ValueError('--project ' + str(chosen) + ' is not one of the repositories given')
+    return chosen, members
+
+
+def snapshot_collection(project, members, output, dependencies=None):
+    """Snapshot several repositories side by side: `NAME/...` for each.
+
+    Only the project must have a CMakeLists.txt. Dependencies named with
+    --dependency still go to the project's own `_gci_deps/NAME`."""
+    parts = [(name + '/', path, name == project) for name, path in sorted(members.items())]
+    for name, path in sorted((dependencies or {}).items()):
+        safe_name(name)
+        if any(path.resolve() == member for member in members.values()):
+            raise ValueError('A repository of the collection cannot also be a dependency: ' + name)
+        parts.append((project + '/_gci_deps/' + name + '/', path.resolve(), True))
+    return combine_snapshots(parts, output)
+
+
+def collection_cache_name(project, members):
+    """The cache a collection's snapshot is kept in on each worker: apart from
+    the project's single-repository cache, and from other collections."""
+    if len(members) == 1:
+        return project
+    digest = hashlib.sha256(','.join(sorted(members)).encode()).hexdigest()[:8]
+    return project + '.with-' + digest
+
+
+def combine_snapshots(parts, output):
+    """One archive and manifest from several snapshots, each under its prefix."""
+    manifest = {}
+    with tempfile.TemporaryDirectory(prefix='bundle-', dir=output.parent) as temporary:
+        archives = []
+        for index, (prefix, path, require_cmake) in enumerate(parts):
+            archive = Path(temporary) / ('part-' + str(index) + '.tar.gz')
+            snapshot(path, archive, require_cmake)
+            archives.append((prefix, archive))
+        with output.open('wb') as raw, gzip.GzipFile(filename='', fileobj=raw, mode='wb', mtime=0) as compressed:
+            with tarfile.open(fileobj=compressed, mode='w|') as combined:
+                for prefix, archive in archives:
+                    with tarfile.open(archive) as incoming:
+                        inner = json.load(incoming.extractfile('manifest.json'))
+                        for name, metadata in sorted(inner.items()):
+                            destination = prefix + name
+                            if destination in manifest:
+                                raise ValueError('Duplicate dependency bundle path')
+                            manifest[destination] = metadata
+                            member = incoming.getmember('source/' + name)
+                            member.name = 'source/' + destination
+                            combined.addfile(member, incoming.extractfile(member))
+                payload = json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()
+                member = tarfile.TarInfo('manifest.json')
+                member.size = len(payload)
+                combined.addfile(member, io.BytesIO(payload))
     return hashlib.sha256(payload).hexdigest(), len(manifest)
 
 
@@ -233,7 +322,13 @@ def main():
     parser.add_argument('--version', action='version', version='%(prog)s 0.1.0')
     parser.add_argument('action', nargs='?', default='test', choices=('list', 'probe', 'test'))
     parser.add_argument('--config', type=Path, default=Path.home() / '.gci/config.yml')
-    parser.add_argument('--repo', type=Path, default=Path.cwd())
+    parser.add_argument('--repo', type=Path, action='append', default=None,
+                        help='A repository to send; repeat for a collection sent side by side '
+                             '(default: the current directory)')
+    parser.add_argument('--project', metavar='NAME',
+                        help='The repository of a collection to build, by directory name (default: the first --repo)')
+    parser.add_argument('--dependency', action='append', default=[], metavar='NAME=PATH',
+                        help='Include an explicit dependency working tree; repeat as needed')
     parser.add_argument('--platforms', help='Comma-separated platform names from private config')
     execution = parser.add_mutually_exclusive_group()
     execution.add_argument('--parallel', action='store_true', help='Run selected platforms concurrently (default)')
@@ -268,16 +363,31 @@ def main():
             missing += ['compiler.' + key for key in ('id', 'cxx', 'major') if not compiler.get(key)]
             if missing:
                 raise ValueError(name + ' needs explicit environment settings: ' + ', '.join(missing))
+    dependencies = {}
+    for item in args.dependency:
+        name, separator, path = item.partition('=')
+        if not separator or not path or name in dependencies:
+            raise ValueError('Each --dependency must have a unique NAME=PATH')
+        dependencies[safe_name(name)] = Path(path).expanduser().resolve()
     worker = Path(__file__).with_name('worker.py').read_bytes()
-    repo = args.repo.resolve()
-    repository_name = safe_name(repo.name) if args.action == 'test' else 'probe'
+    repos = args.repo if args.repo else [Path.cwd()]
+    collection = len(repos) > 1
+    if args.project is not None and not collection:
+        raise ValueError('--project selects one repository of a collection: give --repo more than once')
+    project, members = collection_members(repos, args.project)
+    repo = members[project]
+    repository_name = collection_cache_name(project, members) if args.action == 'test' else 'probe'
     report_root = Path(config.get('reports', str(Path.home() / '.gci/runs'))).expanduser()
     report_root.mkdir(parents=True, exist_ok=True)
     report_dir = Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d-%H%M%S-'), dir=report_root))
     archive = report_dir / 'source.tar.gz'
     source_hash, file_count = None, 0
     if args.action == 'test':
-        source_hash, file_count = snapshot(repo, archive)
+        if collection:
+            source_hash, file_count = snapshot_collection(project, members, archive, dependencies)
+            print('Snapshot: ' + ', '.join(sorted(members)) + '; building ' + project, flush=True)
+        else:
+            source_hash, file_count = snapshot_bundle(repo, archive, dependencies)
         print('Snapshot: ' + str(file_count) + ' files; ' + source_hash[:12], flush=True)
     else:
         archive.write_bytes(b'')
@@ -294,6 +404,8 @@ def main():
     for name, target in targets.items():
         requests[name] = {'action': args.action, 'repository': repository_name,
                           'snapshot': source_hash, 'target': target}
+        if collection:
+            requests[name]['project'] = project
     results = []
     concurrency = 1 if args.sequential else args.max_workers or len(targets)
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
@@ -303,6 +415,9 @@ def main():
             results.append(future.result())
     summary = {'repository': repository_name, 'snapshot': source_hash,
                'files': file_count, 'results': sorted(results, key=lambda r: r['target'])}
+    if collection:
+        summary['project'] = project
+        summary['members'] = sorted(members)
     (report_dir / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf-8')
     print('Reports: ' + str(report_dir))
     for result in summary['results']:
