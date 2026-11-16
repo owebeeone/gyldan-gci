@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gyldan-gci"
+version = "0.1.0"
+description = "Run CMake projects across local, SSH and WSL environments in parallel"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["PyYAML>=6.0.2,<7"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: OS Independent",
+]
+
+[project.scripts]
+gyldan-gci = "gyldan_gci.cli:entrypoint"
+
+[tool.setuptools.packages.find]
+where = ["src"]

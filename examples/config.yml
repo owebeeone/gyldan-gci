@@ -1,0 +1,93 @@
+# Copy to ~/.gci/config.yml on each controller. Placeholder logins only.
+version: 1
+defaults:
+  transport: ssh
+  python: python3
+  cache: ~/.gci/cache
+  presets: [debug, release]
+  build_jobs: 2
+  timeout: 1800
+  install: true
+
+platforms:
+  rpi:
+    host: pi.example
+    login: {user: YOUR_LOGIN, port: 22}
+    # Optional login fields: identity_file: ~/.ssh/id_ed25519, proxy_jump: jump-alias
+    environment:
+      system: Linux
+      host_arch: aarch64
+      target_arch: aarch64
+      generator: Unix Makefiles
+      compiler:
+        id: GNU
+        cxx: /usr/bin/g++-14
+        major: 14
+        # version: 14.2.0  # Set to the version reported by CMake on your host.
+
+  win-x86:
+    host: windows.example
+    login: {user: YOUR_LOGIN, port: 22}
+    python: python
+    local_names: [MY-WINDOWS-PC]
+    environment:
+      system: Windows
+      host_arch: AMD64
+      target_arch: x86_64
+      generator: Visual Studio 17 2022
+      generator_architecture: x64
+      toolset: v143
+      compiler:
+        id: MSVC
+        cxx: C:/Program Files/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/YOUR_TOOLSET_VERSION/bin/Hostx64/x64/cl.exe
+        major: 19
+        # version: YOUR_EXACT_CMAKE_COMPILER_VERSION
+
+  macos-arm:
+    host: arm-mac.example
+    login: {user: YOUR_LOGIN, port: 22}
+    path_prepend: [/opt/homebrew/bin]
+    environment:
+      system: Darwin
+      host_arch: arm64
+      target_arch: arm64
+      generator: Unix Makefiles
+      osx_architectures: [arm64]
+      compiler:
+        id: AppleClang
+        cxx: /usr/bin/c++
+        major: 21  # Replace with the major selected for your matching CI job.
+        # version: YOUR_EXACT_CMAKE_COMPILER_VERSION
+
+  macos-x86:
+    enabled: false
+    host: intel-mac.example
+    login: {user: YOUR_LOGIN, port: 22}
+    environment:
+      system: Darwin
+      host_arch: x86_64
+      target_arch: x86_64
+      generator: Unix Makefiles
+      osx_architectures: [x86_64]
+      compiler:
+        id: AppleClang
+        cxx: /usr/bin/c++
+        major: 17  # Replace to match your host and corresponding CI job.
+
+  wsl-gcc:
+    enabled: false
+    transport: wsl
+    distribution: Ubuntu
+    environment:
+      system: Linux
+      host_arch: x86_64
+      target_arch: x86_64
+      generator: Unix Makefiles
+      compiler: {id: GNU, cxx: /usr/bin/g++-14, major: 14}
+
+# For a sanitizer platform, select Clang explicitly and add configure_args:
+#   - -DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer
+#   - -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined
+# Use presets: [debug] and distinct platform names/caches.
+# Prefer ~/.ssh/config and ssh-agent. Never store passwords or private-key
+# contents here. Real logins and tool paths belong ONLY in ~/.gci/config.yml.

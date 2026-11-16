@@ -1,0 +1,11 @@
+scratch/
+build/
+dist/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.gci/
+config.yml
+!examples/config.yml
+.pytest_cache/
