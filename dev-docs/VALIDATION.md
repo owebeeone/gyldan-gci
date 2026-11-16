@@ -18,14 +18,14 @@ CMake/C++23 smoke project, not a completed key-encoding implementation.
 | Pi, ARM64 Linux | GCC 14.2.0 | Native |
 | WSL, x86-64 Linux | GCC 14.3.0 | Native WSL |
 | WSL, x86-64 Linux | Clang 18.1.8 | Native WSL |
-| Dabeest, x86-64 Windows | MSVC 19.44.35228.0 | Native |
-| Magenta, x86-64 Windows | MSVC 19.33.31630.0 | Native |
+| Windows 11, x86-64 | MSVC 19.44.35228.0 | Native |
+| Windows 10, x86-64 | MSVC 19.33.31630.0 | Native |
 | Mac, ARM64 | AppleClang 21.0.0.21000099 | Native |
 | Mac, x86-64 target | AppleClang 21.0.0.21000099 | Apple Silicon plus Rosetta |
 
 The CMake smoke project was also launched through the installed CLI on each of
 the four machines against its native platform. Sequential execution of the Pi
-and Dabeest platforms passed. A simultaneous attempt to use the same Pi cache
+and Windows 11 platforms passed. A simultaneous attempt to use the same Pi cache
 from two controllers was refused by the lock, then passed after the other run
 completed. No remote reference repository or scratch directory was modified.
 
@@ -51,10 +51,10 @@ The successful full-matrix reports are under each controller's private
 
 | Controller | Report directory |
 | --- | --- |
-| Dabeest | `20261116-155349-w0y4i6p6` |
+| Windows 11 | `20261116-155349-w0y4i6p6` |
 | Mac | `20261116-155354-x6qpucw2` |
 | Pi | `20261116-155359-9pnfcr37` |
-| Magenta | `20261116-155403-8tx6iwbo` |
+| Windows 10 | `20261116-155403-8tx6iwbo` |
 
 The two Windows compilers have different installed toolset versions. Exact
 versions are explicit in private configs, but this does not establish full

@@ -34,10 +34,10 @@ details, SSH options, host cache paths and machine-specific tool paths there.
 Use SSH keys/agents or aliases in `~/.ssh/config`, never stored passwords.
 The CLI does not disable SSH host-key verification.
 
-Platforms are named entries under `platforms:`. For example, `rpi`, `win-x86`,
+Platforms are named entries under `platforms:`. For example, `rpi`, `win11-x64-ntfs`,
 `macos-arm`, `macos-x86`, `wsl-gcc` and `wsl-clang` can select different hosts,
 architectures or compiler profiles. The names are labels chosen in your private
-config; configure `-A x64` for a 64-bit MSVC build. Here `win-x86` conventionally
+config; configure `-A x64` for a 64-bit MSVC build. Here `win11-x64-ntfs` conventionally
 means x86-64; use a separate explicitly configured platform for 32-bit Windows.
 
 Each platform has a `host`, a separate `login` mapping (`user`, optional `port`,
@@ -81,8 +81,8 @@ Mac CI remains the native check. Distinct platforms receive distinct caches.
 From the C++ repository being tested:
 
 ```console
-gyldan-gci --platforms rpi,win-x86,macos-arm,macos-x86 --parallel
-gyldan-gci --platforms rpi,win-x86,macos-arm,macos-x86 --sequential
+gyldan-gci --platforms rpi,win11-x64-ntfs,macos-arm,macos-x86 --parallel
+gyldan-gci --platforms rpi,win11-x64-ntfs,macos-arm,macos-x86 --sequential
 ```
 
 Other useful invocations:
@@ -90,7 +90,7 @@ Other useful invocations:
 ```console
 gyldan-gci --repo ../gyldan-key-encoding --parallel
 gyldan-gci --repo gyldan-query --repo gyldan-base --repo gyldan-key-encoding   # a collection
-gyldan-gci probe --platforms rpi,win-x86,macos-arm
+gyldan-gci probe --platforms rpi,win11-x64-ntfs,macos-arm
 gyldan-gci list
 gyldan-gci --dry-run
 gyldan-gci --platforms wsl-gcc,wsl-clang,rpi --max-workers 2
@@ -146,7 +146,7 @@ packages; use repeatable `--dependency NAME=PATH` arguments when testing current
 working changes in dependent members:
 
 ```console
-gyldan-gci --repo gyldan-store --dependency gyldan-base=gyldan-base --dependency gyldan-testing=gyldan-testing --platforms rpi,win-x86,win-x86-magenta,macos-arm,macos-x86,wsl-gcc,wsl-clang --parallel
+gyldan-gci --repo gyldan-store --dependency gyldan-base=gyldan-base --dependency gyldan-testing=gyldan-testing --platforms rpi,win11-x64-ntfs,win10-x64-ntfs,macos-arm,macos-x86,wsl-gcc,wsl-clang --parallel
 ```
 
 Each explicitly named dependency uses the same Git-listed working-source
