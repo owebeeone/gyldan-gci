@@ -18,7 +18,34 @@ import unittest
 from unittest import mock
 
 from gyldan_gci import cli as gci
+from gyldan_gci import worker
 SCRIPTS = Path(gci.__file__).parent
+
+
+class WorkerResultTests(unittest.TestCase):
+    def test_cleanup_failure_overrides_completed_work(self):
+        request = {'target': {'name': 'local-cleanup-regression'}}
+        encoded = base64.b64encode(json.dumps(request).encode()).decode()
+        message = 'cleanup failed after successful work'
+
+        def execute_then_fail_cleanup(request, result):
+            try:
+                result['status'] = 'passed'
+            finally:
+                raise RuntimeError(message)
+
+        with mock.patch.object(worker, 'execute', side_effect=execute_then_fail_cleanup), \
+                mock.patch.object(sys, 'argv', ['gci_worker.py', encoded]), \
+                mock.patch('sys.stdout', new_callable=io.StringIO) as output:
+            code = worker.main()
+
+        records = [json.loads(line[len('GCI_RESULT='):]) for line in output.getvalue().splitlines()
+                   if line.startswith('GCI_RESULT=')]
+        self.assertEqual(code, 1)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]['status'], 'failed')
+        self.assertEqual(records[0]['error'], message)
+        self.assertEqual(records[0]['target'], request['target']['name'])
 
 
 class SnapshotTests(unittest.TestCase):

@@ -274,6 +274,7 @@ def main():
         result['target'] = request['target']['name']
         execute(request, result)
     except Exception as error:
+        result['status'] = 'failed'
         result['error'] = str(error)
         emit('ERROR ' + str(error))
     emit('GCI_RESULT=' + json.dumps(result))
