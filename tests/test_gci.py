@@ -26,6 +26,13 @@ SCRIPTS = Path(gci.__file__).parent
 
 
 class WorkerResultTests(unittest.TestCase):
+    def test_empty_test_presets_stop_the_worker_before_commands(self):
+        request = {'action': 'test', 'target': {'name': 'empty', 'presets': []}}
+        with mock.patch.object(worker, 'command') as command:
+            with self.assertRaisesRegex(ValueError, 'empty needs a nonempty presets list'):
+                worker.execute(request, {})
+        command.assert_not_called()
+
     def test_cleanup_failure_overrides_completed_work(self):
         request = {'target': {'name': 'local-cleanup-regression'}}
         encoded = base64.b64encode(json.dumps(request).encode()).decode()
@@ -317,6 +324,53 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(gci.main(), 1)
         summary = json.loads(next((self.root/'reports').glob('*/summary.json')).read_text())
         self.assertEqual(len(summary['results']), 2)
+
+    def test_test_run_rejects_empty_presets_before_snapshot_or_launch(self):
+        reports = self.root / 'reports'
+        config = self.root / 'config.yml'
+        config.write_text(json.dumps({
+            'version': 1, 'reports': str(reports),
+            'profiles': {'empty': {'presets': []}},
+            'platforms': {'without-presets': {'transport': 'local', 'profile': 'empty'}},
+        }), encoding='utf-8')
+        for options in ([], ['--dry-run']):
+            with self.subTest(options=options):
+                argv = ['gyldan-gci', '--config', str(config), '--repo', str(self.root), *options]
+                with mock.patch.object(sys, 'argv', argv), \
+                        mock.patch.object(gci, 'snapshot_bundle') as snapshot, \
+                        mock.patch.object(gci, 'run_target') as run, \
+                        mock.patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                    self.assertEqual(gci.entrypoint(), 2)
+                self.assertIn('without-presets needs a nonempty presets list', stderr.getvalue())
+                snapshot.assert_not_called()
+                run.assert_not_called()
+                self.assertFalse(reports.exists())
+
+    def test_listing_shows_empty_and_default_presets(self):
+        config = {'platforms': {'empty': {'transport': 'local', 'presets': []},
+                                'default': {'transport': 'local'}}}
+        with mock.patch.object(sys, 'argv', ['gyldan-gci', 'list']), \
+                mock.patch.object(gci, 'read_config', return_value=config), \
+                mock.patch('sys.stdout', new_callable=io.StringIO) as stdout:
+            self.assertEqual(gci.entrypoint(), 0)
+        self.assertEqual(stdout.getvalue().splitlines(),
+                         ['empty: local, unspecified compiler , presets=',
+                          'default: local, unspecified compiler , presets=debug,release'])
+
+    def test_probe_accepts_empty_presets(self):
+        config = {'reports': str(self.root / 'reports'),
+                  'platforms': {'empty': {'transport': 'local', 'presets': []}}}
+        argv = ['gyldan-gci', 'probe', '--repo', str(self.root)]
+        result = {'target': 'empty', 'status': 'passed'}
+        with mock.patch.object(sys, 'argv', argv), \
+                mock.patch.object(gci, 'read_config', return_value=config), \
+                mock.patch.object(gci, 'snapshot_bundle') as snapshot, \
+                mock.patch.object(gci, 'run_target', return_value=result) as run, \
+                mock.patch('sys.stdout', new_callable=io.StringIO):
+            self.assertEqual(gci.entrypoint(), 0)
+        snapshot.assert_not_called()
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[2]['target']['presets'], [])
 
     def test_execution_flags_are_mutually_exclusive(self):
         with mock.patch.object(sys, 'argv', ['gyldan-gci', '--parallel', '--sequential']), \

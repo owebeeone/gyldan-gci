@@ -323,6 +323,9 @@ def verify_environment(metadata, expected):
 
 def execute(request, result):
     target = request['target']
+    presets = target.get('presets', ['debug', 'release'])
+    if request['action'] == 'test' and (not isinstance(presets, list) or not presets):
+        raise ValueError(target['name'] + ' needs a nonempty presets list for tests')
     deadline = time.monotonic() + float(target.get('timeout', 1800))
     env = os.environ.copy()
     env.update({str(k): str(v) for k, v in target.get('env', {}).items()})
@@ -383,7 +386,7 @@ def execute(request, result):
                 raise ValueError('The collection project has no CMakeLists.txt: ' + request['project'])
         result['snapshot'] = request['snapshot']
         result['presets'] = []
-        for preset in target.get('presets', ['debug', 'release']):
+        for preset in presets:
             if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', preset):
                 raise ValueError('Unsafe preset name')
             build = cache / 'build' / preset

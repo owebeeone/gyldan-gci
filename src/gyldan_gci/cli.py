@@ -347,6 +347,16 @@ def main():
         raise ValueError('--max-workers must be positive')
     if args.sequential and args.max_workers is not None:
         raise ValueError('--max-workers only applies to parallel execution')
+    if args.action == 'test':
+        for name, target in targets.items():
+            presets = target.get('presets', ['debug', 'release'])
+            if not isinstance(presets, list) or not presets:
+                raise ValueError(name + ' needs a nonempty presets list for tests')
+            try:
+                for preset in presets:
+                    safe_name(preset)
+            except ValueError as error:
+                raise ValueError(name + ' has an invalid test preset: ' + str(error)) from error
     if args.action == 'list' or args.dry_run:
         for name, target in targets.items():
             compiler = target.get('environment', {}).get('compiler', {})

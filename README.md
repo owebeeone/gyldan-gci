@@ -107,6 +107,10 @@ machines when several platforms share one host. With no platform selection,
 all entries except `enabled: false` run. Explicit selection of an unavailable
 platform fails rather than reporting a skip as a pass.
 
+A test run requires at least one preset per selected platform. Omit
+`presets` to use `debug` and `release`. An empty list is allowed for
+`list` and `probe` and is rejected by test runs, including test dry runs.
+
 `probe` checks Python, CMake, CTest and an optional `compiler_probe` command. It
 does not compile a project and is not evidence of a successful project build.
 
