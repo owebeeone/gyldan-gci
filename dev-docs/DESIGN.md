@@ -21,7 +21,12 @@ changes get distinct cache namespaces; unchanged file timestamps are retained.
 
 Private config and SSH identities remain on the launching machine. Example
 configuration has placeholder addresses only. Remote workers need Python/CMake
-and toolchains but not PyYAML or an installed controller package. Actual compiler
-metadata comes from CMake; missing/incorrect tools fail rather than being silently
-substituted. The README describes environment provisioning and retained-cache
-cleanup limits, source snapshot consistency and project-owned consumer tests.
+and toolchains but not PyYAML or an installed controller package. CMake supplies
+the selected compiler metadata and a compiled C++ ABI probe. The worker verifies
+architecture and pointer width from the probe, including all slices in a
+universal binary. With a multi-config generator it selects the build
+configuration for CMake's probe and isolates the cache by that selection.
+These checks describe the configured compiler and its flags. CMake targets
+that override their own architecture have their own validation obligations.
+The README describes environment provisioning and retained-cache cleanup
+limits, source snapshot consistency and project-owned consumer tests.

@@ -10,6 +10,7 @@ import platform
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tarfile
@@ -135,17 +136,154 @@ def stage_source(cache, expected_hash):
         return source
 
 
+ELF_TARGETS = {
+    (3, 32): 'x86',
+    (8, 32): 'mips',
+    (8, 64): 'mips64',
+    (20, 32): 'ppc',
+    (21, 64): 'ppc64',
+    (22, 32): 's390',
+    (22, 64): 's390x',
+    (40, 32): 'arm',
+    (62, 32): 'x86_64-x32',
+    (62, 64): 'x86_64',
+    (183, 32): 'arm64-ilp32',
+    (183, 64): 'arm64',
+    (243, 32): 'riscv32',
+    (243, 64): 'riscv64',
+    (258, 32): 'loongarch32',
+    (258, 64): 'loongarch64',
+}
+
+COFF_TARGETS = {
+    0x014c: ('x86', 32),
+    0x01c0: ('arm', 32),
+    0x01c4: ('arm', 32),
+    0x8664: ('x86_64', 64),
+    0xaa64: ('arm64', 64),
+}
+
+MACH_TARGETS = {
+    7: ('x86', 32),
+    12: ('arm', 32),
+    18: ('ppc', 32),
+    0x01000007: ('x86_64', 64),
+    0x0100000c: ('arm64', 64),
+    0x01000012: ('ppc64', 64),
+    0x0200000c: ('arm64_32', 32),
+}
+
+
+def mach_target(cpu, subtype):
+    target = MACH_TARGETS[cpu]
+    if cpu == 0x0100000c and subtype & 0xffffff == 2:
+        return 'arm64e', 64
+    if cpu == 0x01000007 and subtype & 0xffffff == 8:
+        return 'x86_64h', 64
+    return target
+
+
+def archive_targets(data):
+    targets = set()
+    offset = 8
+    while offset < len(data):
+        header = data[offset:offset + 60]
+        if header[58:60] != b'`\n':
+            raise ValueError('Invalid compiler ABI archive member')
+        name = header[:16].strip()
+        size = int(header[48:58])
+        start = offset + 60
+        end = start + size
+        offset = end + (size & 1)
+        if size < 0 or offset > len(data):
+            raise ValueError('Invalid compiler ABI archive member size')
+        if name.startswith(b'#1/'):
+            length = int(name[3:])
+            if not 0 < length <= size:
+                raise ValueError('Invalid compiler ABI archive member name')
+            name = data[start:start + length].rstrip(b'\0')
+            start += length
+        if name in (b'/', b'//', b'/SYM64/') or name.startswith(b'__.SYMDEF'):
+            continue
+        targets.update(artifact_targets(data[start:end]))
+    return targets
+
+
+def artifact_targets(data):
+    """Read machine and ABI width from CMake's compiled compiler-ABI artifact."""
+    magic = data[:4]
+    if magic == b'\x7fELF':
+        width = {1: 32, 2: 64}[data[4]]
+        endian = {1: '<', 2: '>'}[data[5]]
+        machine, = struct.unpack_from(endian + 'H', data, 18)
+        return {(ELF_TARGETS[machine, width], width)}
+    if magic in (b'\xfe\xed\xfa\xce', b'\xfe\xed\xfa\xcf',
+                 b'\xce\xfa\xed\xfe', b'\xcf\xfa\xed\xfe'):
+        endian = '>' if magic[0] == 0xfe else '<'
+        cpu, subtype = struct.unpack_from(endian + 'II', data, 4)
+        return {mach_target(cpu, subtype)}
+    if magic in (b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf',
+                 b'\xbe\xba\xfe\xca', b'\xbf\xba\xfe\xca'):
+        endian = '>' if magic[0] == 0xca else '<'
+        record = struct.Struct(endian + ('IIQQII' if 0xbf in magic else 'IIIII'))
+        count, = struct.unpack_from(endian + 'I', data, 4)
+        if not 0 < count <= (len(data) - 8) // record.size:
+            raise ValueError('Invalid universal compiler ABI architecture table')
+        targets = set()
+        for index in range(count):
+            cpu, subtype, start, size, *_ = record.unpack_from(data, 8 + index * record.size)
+            if not 0 < start < start + size <= len(data):
+                raise ValueError('Invalid universal compiler ABI slice size')
+            target = mach_target(cpu, subtype)
+            if artifact_targets(data[start:start + size]) != {target}:
+                raise ValueError('Compiler ABI slice disagrees with its architecture table')
+            targets.add(target)
+        return targets
+    if data.startswith(b'!<arch>\n'):
+        return archive_targets(data)
+    if data.startswith(b'MZ'):
+        pe_offset, = struct.unpack_from('<I', data, 0x3c)
+        if data[pe_offset:pe_offset + 4] != b'PE\0\0':
+            raise ValueError('Invalid PE compiler ABI signature')
+        machine, = struct.unpack_from('<H', data, pe_offset + 4)
+        optional_magic, = struct.unpack_from('<H', data, pe_offset + 24)
+        target = COFF_TARGETS[machine]
+        if target[1] != {0x10b: 32, 0x20b: 64}[optional_magic]:
+            raise ValueError('Compiler ABI PE machine and pointer width disagree')
+        return {target}
+    machine, sections = struct.unpack_from('<HH', data)
+    if len(data) >= 20 and sections:
+        return {COFF_TARGETS[machine]}
+    raise ValueError('Unrecognized C++ compiler ABI artifact')
+
+
+def compiled_targets(compiler_file):
+    artifact = compiler_file.with_name('CMakeDetermineCompilerABI_CXX.bin')
+    try:
+        data = artifact.read_bytes()
+        targets = artifact_targets(data)
+        if not targets:
+            raise ValueError('Compiler ABI artifact contains no targets')
+        recorded_widths = {8 * int(size) for size in re.findall(rb'INFO:sizeof_dptr\[([0-9]+)\]', data)}
+        if recorded_widths and recorded_widths != {width for _, width in targets}:
+            raise ValueError('Compiler ABI pointer-size markers disagree with the binary headers')
+    except (OSError, IndexError, KeyError, struct.error, ValueError) as error:
+        raise ValueError(f'Cannot determine C++ target architecture from {artifact.name}: {error}') from error
+    return dict(sorted(targets))
+
+
 def compiler_metadata(build):
     files = list((build / 'CMakeFiles').glob('*/CMakeCXXCompiler.cmake'))
     if not files:
         raise ValueError('Configured project has no C++ compiler metadata')
-    text = max(files, key=lambda p: p.stat().st_mtime_ns).read_text(encoding='utf-8')
+    compiler_file = max(files, key=lambda p: p.stat().st_mtime_ns)
+    text = compiler_file.read_text(encoding='utf-8')
     result = {}
     for key in ('CMAKE_CXX_COMPILER', 'CMAKE_CXX_COMPILER_ID', 'CMAKE_CXX_COMPILER_VERSION',
                 'CMAKE_CXX_COMPILER_ARCHITECTURE_ID'):
-        match = re.search(r'set\(' + key + r' "([^"]*)"\)', text)
-        result[key] = match.group(1) if match else ''
-    system_file = max(files, key=lambda p: p.stat().st_mtime_ns).with_name('CMakeSystem.cmake')
+        match = re.search(r'set\(' + key + r' (?:"([^"]*)"|([^"\s)]+))\)', text)
+        result[key] = (match.group(1) or match.group(2) or '') if match else ''
+    system_file = compiler_file.with_name('CMakeSystem.cmake')
     system = system_file.read_text(encoding='utf-8')
     match = re.search(r'set\(CMAKE_SYSTEM_PROCESSOR "([^"]*)"\)', system)
     result['system_processor'] = match.group(1) if match else ''
@@ -153,15 +291,34 @@ def compiler_metadata(build):
     for variable in ('CMAKE_GENERATOR', 'CMAKE_GENERATOR_PLATFORM', 'CMAKE_OSX_ARCHITECTURES'):
         match = re.search(r'^' + variable + r':[^=]+=([^\n]*)', cache, re.M)
         result[variable] = match.group(1).strip() if match else ''
-    result['target_arch'] = (result['CMAKE_OSX_ARCHITECTURES'] or
-                             result['CMAKE_CXX_COMPILER_ARCHITECTURE_ID'] or
-                             result['CMAKE_GENERATOR_PLATFORM'] or result['system_processor'])
+    targets = compiled_targets(compiler_file)
+    result['target_arch'] = ';'.join(targets)
+    result['target_pointer_bits'] = targets
     return result
 
 
 def normalized_arch(value):
-    return {'amd64': 'x86_64', 'x64': 'x86_64', 'aarch64': 'arm64',
-            'win32': 'x86', 'i386': 'x86', 'i686': 'x86'}.get(value.lower(), value.lower())
+    aliases = {'amd64': 'x86_64', 'x64': 'x86_64', 'aarch64': 'arm64', 'win32': 'x86',
+               'i386': 'x86', 'i686': 'x86'}
+    names = (part.strip().lower() for part in value.split(';'))
+    return ';'.join(sorted(aliases.get(name, name) for name in names))
+
+
+def verify_environment(metadata, expected):
+    for key, actual in (('compiler_id', metadata['CMAKE_CXX_COMPILER_ID']),
+                        ('compiler_major', metadata['CMAKE_CXX_COMPILER_VERSION'].split('.')[0]),
+                        ('compiler_version', metadata['CMAKE_CXX_COMPILER_VERSION']),
+                        ('compiler_path', metadata['CMAKE_CXX_COMPILER']),
+                        ('target_arch', metadata['target_arch']),
+                        ('system', platform.system()), ('machine', platform.machine())):
+        wanted = str(expected.get(key, ''))
+        if key in ('target_arch', 'machine'):
+            wanted, actual = normalized_arch(wanted), normalized_arch(actual)
+        if key == 'compiler_path':
+            wanted, actual = os.path.normcase(os.path.realpath(wanted)), os.path.normcase(os.path.realpath(actual))
+        if key in expected and wanted != actual:
+            raise ValueError('CI environment mismatch for ' + key + ': expected ' +
+                             str(expected[key]) + ', got ' + actual)
 
 
 def execute(request, result):
@@ -193,6 +350,11 @@ def execute(request, result):
     # A compiler/configuration change must not silently reuse CMake's old compiler.
     settings = {key: target.get(key) for key in
                 ('env', 'path_prepend', 'cmake', 'ctest', 'configure_args', 'expect')}
+    generator = result['requested_environment'].get('generator', '')
+    multi_config = generator in ('Xcode', 'Ninja Multi-Config') or generator.startswith('Visual Studio ')
+    configurations = target.get('configurations', {})
+    if multi_config:
+        settings['abi_configurations'] = configurations
     settings_hash = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:16]
     cache = root / request['repository'] / target['name'] / settings_hash
     cache.mkdir(parents=True, exist_ok=True)
@@ -225,30 +387,18 @@ def execute(request, result):
             if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', preset):
                 raise ValueError('Unsafe preset name')
             build = cache / 'build' / preset
+            configuration = configurations.get(preset, preset.capitalize())
             args = [cmake, '--preset', preset, '-S', source, '-B', build,
                     '-DCMAKE_CXX_STANDARD=23', '-DCMAKE_CXX_EXTENSIONS=OFF']
             args += target.get('configure_args', [])
+            if multi_config:
+                args.append('-DCMAKE_TRY_COMPILE_CONFIGURATION=' + configuration)
             if (source / '_gci_deps').is_dir():
                 args.append('-DGYLDAN_DEPENDENCY_ROOT=' + str(source / '_gci_deps'))
             command(args, source, env, deadline)
             metadata = compiler_metadata(build)
             emit('COMPILER ' + json.dumps(metadata))
-            expected = target.get('expect', {})
-            for key, actual in (('compiler_id', metadata['CMAKE_CXX_COMPILER_ID']),
-                                ('compiler_major', metadata['CMAKE_CXX_COMPILER_VERSION'].split('.')[0]),
-                                ('compiler_version', metadata['CMAKE_CXX_COMPILER_VERSION']),
-                                ('compiler_path', metadata['CMAKE_CXX_COMPILER']),
-                                ('target_arch', metadata['target_arch']),
-                                ('system', platform.system()), ('machine', platform.machine())):
-                wanted = str(expected.get(key, ''))
-                if key in ('target_arch', 'machine'):
-                    wanted, actual = normalized_arch(wanted), normalized_arch(actual)
-                if key == 'compiler_path':
-                    wanted, actual = os.path.normcase(os.path.realpath(wanted)), os.path.normcase(os.path.realpath(actual))
-                if key in expected and wanted != actual:
-                    raise ValueError('CI environment mismatch for ' + key + ': expected ' +
-                                     str(expected[key]) + ', got ' + actual)
-            configuration = target.get('configurations', {}).get(preset, preset.capitalize())
+            verify_environment(metadata, target.get('expect', {}))
             jobs = int(target.get('build_jobs', 2))
             if jobs < 1:
                 raise ValueError('build_jobs must be positive')

@@ -1,4 +1,4 @@
-"""Controller/worker regression tests. No network or C++ compiler required."""
+"""Controller/worker regression tests. A local GNU compiler check is optional."""
 from __future__ import annotations
 
 import base64
@@ -8,6 +8,9 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
+import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -46,6 +49,115 @@ class WorkerResultTests(unittest.TestCase):
         self.assertEqual(records[0]['status'], 'failed')
         self.assertEqual(records[0]['error'], message)
         self.assertEqual(records[0]['target'], request['target']['name'])
+
+
+class CompilerTargetTests(unittest.TestCase):
+    def compiler_fixture(self, root):
+        compiler = root / 'CMakeFiles' / '3.25'
+        compiler.mkdir(parents=True)
+        (compiler / 'CMakeCXXCompiler.cmake').write_text(
+            'set(CMAKE_CXX_COMPILER "/usr/bin/g++")\n'
+            'set(CMAKE_CXX_COMPILER_ID "GNU")\n'
+            'set(CMAKE_CXX_COMPILER_VERSION "12.2")\n', encoding='utf-8')
+        (compiler / 'CMakeSystem.cmake').write_text(
+            'set(CMAKE_SYSTEM_PROCESSOR "x86_64")\n', encoding='utf-8')
+        (root / 'CMakeCache.txt').write_text('CMAKE_GENERATOR:INTERNAL=Unix Makefiles\n',
+                                            encoding='utf-8')
+        return compiler / 'CMakeDetermineCompilerABI_CXX.bin'
+
+    def test_gnu_target_uses_elf_abi_instead_of_host_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifact = self.compiler_fixture(root)
+            elf32 = bytearray(52)
+            elf32[:6] = b'\x7fELF\x01\x01'
+            for machine, arch in ((3, 'x86'), (62, 'x86_64-x32')):
+                with self.subTest(arch=arch):
+                    struct.pack_into('<H', elf32, 18, machine)
+                    artifact.write_bytes(elf32)
+                    metadata = worker.compiler_metadata(root)
+                    self.assertEqual(metadata['system_processor'], 'x86_64')
+                    self.assertEqual(metadata['target_arch'], arch)
+                    self.assertEqual(metadata['target_pointer_bits'], {arch: 32})
+                    with self.assertRaisesRegex(ValueError, 'expected x86_64, got ' + arch):
+                        worker.verify_environment(metadata, {'target_arch': 'x86_64'})
+
+    def test_missing_compiler_abi_has_no_host_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.compiler_fixture(root)
+            with self.assertRaisesRegex(ValueError, r'Cannot determine C\+\+ target architecture'):
+                worker.compiler_metadata(root)
+
+    def test_universal_mach_requires_both_compiled_slices(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifact = self.compiler_fixture(root)
+            slices = [(0x01000007, 3), (0x0100000c, 0)]
+            mach_header = [struct.pack('<III20x', 0xfeedfacf, cpu, subtype) for cpu, subtype in slices]
+            fat_header = struct.pack('>II', 0xcafebabe, len(slices))
+            fat_header += b''.join(struct.pack('>IIIII', cpu, subtype, 48 + index * 32, 32, 0)
+                                   for index, (cpu, subtype) in enumerate(slices))
+            artifact.write_bytes(fat_header + b''.join(mach_header))
+            metadata = worker.compiler_metadata(root)
+            self.assertEqual(metadata['target_pointer_bits'], {'arm64': 64, 'x86_64': 64})
+            worker.verify_environment(metadata, {'target_arch': 'x64;aarch64'})
+            with self.assertRaisesRegex(ValueError, 'CI environment mismatch for target_arch'):
+                worker.verify_environment(metadata, {'target_arch': 'arm64'})
+
+    def test_pe_machine_with_optional_header_width(self):
+        pe = bytearray(128)
+        pe[:2] = b'MZ'
+        struct.pack_into('<I', pe, 0x3c, 64)
+        pe[64:68] = b'PE\0\0'
+        struct.pack_into('<H', pe, 68, 0xaa64)
+        struct.pack_into('<H', pe, 88, 0x20b)
+        self.assertEqual(worker.artifact_targets(pe), {('arm64', 64)})
+        struct.pack_into('<H', pe, 88, 0x10b)
+        with self.assertRaisesRegex(ValueError, 'machine and pointer width disagree'):
+            worker.artifact_targets(pe)
+
+    def test_multi_config_build_uses_same_configuration_for_compiler_probe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'source'
+            request = {'action': 'test', 'repository': 'fixture', 'snapshot': 'test',
+                       'target': {'name': 'windows', 'cache': directory, 'presets': ['custom'],
+                                  'environment': {'generator': 'Visual Studio 17 2022'},
+                                  'configurations': {'custom': 'RelWithDebInfo'}, 'install': False}}
+            metadata = {'CMAKE_CXX_COMPILER_ID': 'MSVC', 'CMAKE_CXX_COMPILER_VERSION': '19.44',
+                        'CMAKE_CXX_COMPILER': 'cl.exe', 'target_arch': 'x86_64'}
+            result = {}
+            with mock.patch.object(worker, 'stage_source', return_value=source), \
+                    mock.patch.object(worker, 'compiler_metadata', return_value=metadata), \
+                    mock.patch.object(worker, 'emit'), mock.patch.object(worker, 'command') as run:
+                worker.execute(request, result)
+            configure, build = (run.call_args_list[index].args[0] for index in (2, 3))
+            self.assertIn('-DCMAKE_TRY_COMPILE_CONFIGURATION=RelWithDebInfo', configure)
+            self.assertEqual(build[build.index('--config') + 1], 'RelWithDebInfo')
+            self.assertEqual(result['status'], 'passed')
+
+    @unittest.skipUnless(platform.system() == 'Linux' and platform.machine() == 'x86_64'
+                         and shutil.which('cmake') and shutil.which('g++') and shutil.which('make'),
+                         'requires Linux x86_64 with CMake, GNU C++ and Make')
+    def test_real_gnu_32_bit_compiler_probe_on_64_bit_host(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'CMakeLists.txt').write_text(
+                'cmake_minimum_required(VERSION 3.25)\nproject(Abi LANGUAGES CXX)\n', encoding='utf-8')
+            # A static try-compile needs no 32-bit runtime linker or libraries.
+            build = root / 'build'
+            result = subprocess.run(
+                ['cmake', '-G', 'Unix Makefiles', '-S', str(root), '-B', str(build),
+                 '-DCMAKE_CXX_COMPILER=' + shutil.which('g++'),
+                 '-DCMAKE_CXX_FLAGS=-m32', '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY'],
+                capture_output=True, text=True, timeout=60)
+            if result.returncode:
+                self.skipTest('GNU C++ cannot configure a 32-bit static ABI probe: ' + result.stderr)
+            metadata = worker.compiler_metadata(build)
+            self.assertEqual(metadata['system_processor'], 'x86_64')
+            worker.verify_environment(metadata, {'target_arch': 'x86'})
+            with self.assertRaisesRegex(ValueError, 'expected x86_64, got x86'):
+                worker.verify_environment(metadata, {'target_arch': 'x86_64'})
 
 
 class SnapshotTests(unittest.TestCase):

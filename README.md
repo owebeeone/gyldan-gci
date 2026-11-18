@@ -51,8 +51,11 @@ select `osx_architectures` when targeting a particular architecture.
 
 The runner passes the compiler path to CMake and verifies the actual executable,
 family, major/full version and target architecture after configuration, before
-building. This makes a label such as `rpi` identify a concrete machine and
-compiler rather than whichever `c++` happens to be first on its PATH.
+building. The target check reads CMake's compiled C++ ABI probe to identify
+the CPU architecture and pointer width. A missing or unrecognized probe fails
+the target check. For a universal macOS target, use a semicolon-separated
+`target_arch` such as `arm64;x86_64`. Every requested slice must match.
+The worker records widths for each compiled architecture in the report.
 
 Each platform selects `transport: ssh`, `local` or `wsl`. `local_names` may list
 native hostnames that should run locally instead of SSH back to themselves.
