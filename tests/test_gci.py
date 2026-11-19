@@ -24,7 +24,25 @@ from unittest import mock
 
 from gyldan_gci import cli as gci
 from gyldan_gci import worker
-SCRIPTS = Path(gci.__file__).parent
+
+
+def stage_archive(cache, archive, digest, *project):
+    # Load the standalone worker without putting its source on the command line.
+    code = """
+import runpy
+import sys
+from pathlib import Path
+
+worker = runpy.run_path(sys.argv[1])
+cache = Path(sys.argv[2])
+cache.mkdir(exist_ok=True)
+source = worker['stage_source'](cache, sys.argv[3])
+if len(sys.argv) > 4:
+    print(worker['safe_path'](source, sys.argv[4]))
+"""
+    with archive.open('rb') as source:
+        return subprocess.run([sys.executable, '-c', code, worker.__file__, str(cache), digest, *project],
+                              stdin=source, capture_output=True)
 
 
 class WorkerResultTests(unittest.TestCase):
@@ -299,26 +317,16 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(archive.read_bytes(), other.read_bytes())
 
     def test_worker_sync_preserves_unchanged_files_and_removes_deleted_files(self):
-        worker_source = (SCRIPTS / 'worker.py').read_text(encoding='utf-8')
-        # Execute stage_source without running the command-line entry point.
-        module_source = worker_source.split("if __name__ == '__main__':")[0]
-        harness = module_source + '\n' + (
-            "cache=Path(sys.argv[1]); cache.mkdir(exist_ok=True); "
-            "stage_source(cache,sys.argv[2])\n")
         archive = self.root / 'source.tar.gz'
         digest, _ = gci.snapshot(self.repo, archive)
         cache = self.root / 'cache'
-        def sync():
-            with archive.open('rb') as source:
-                return subprocess.run([sys.executable, '-c', harness, str(cache), digest],
-                                      stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        result = sync()
+        result = stage_archive(cache, archive, digest)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         unchanged = cache / 'source/tracked.txt'
         timestamp = unchanged.stat().st_mtime_ns
         (self.repo / 'new file.txt').unlink()
         digest, _ = gci.snapshot(self.repo, archive)
-        result = sync()
+        result = stage_archive(cache, archive, digest)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.assertEqual(unchanged.stat().st_mtime_ns, timestamp)
         self.assertFalse((cache / 'source/new file.txt').exists())
@@ -372,12 +380,8 @@ class SnapshotTests(unittest.TestCase):
                 info = tarfile.TarInfo(name)
                 info.size = len(data)
                 outgoing.addfile(info, io.BytesIO(data))
-        code = (SCRIPTS / 'worker.py').read_text(encoding='utf-8').split("if __name__ == '__main__':")[0]
-        code += '\ncache=Path(sys.argv[1]); cache.mkdir(); stage_source(cache,sys.argv[2])\n'
         cache = self.root / 'cache'
-        with archive.open('rb') as source:
-            result = subprocess.run([sys.executable, '-c', code, str(cache), digest], stdin=source,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        result = stage_archive(cache, archive, digest)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((cache / 'source').exists())
 
@@ -467,6 +471,74 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual((source / 'include/header.h').read_bytes(), b'header content')
             self.stage_payloads(cache, {'include': b'replacement file'})
             self.assertEqual((source / 'include').read_bytes(), b'replacement file')
+
+    def test_worker_warm_rename_matches_cold_source_spelling(self):
+        warm, cold = self.root / 'warm', self.root / 'cold'
+        warm.mkdir()
+        cold.mkdir()
+        retained = {'include/Kept/MixedCase.h': b'kept'}
+        source = self.stage_payloads(warm, retained | {
+            'include/Widget/Stable.h': b'unchanged bytes',
+            'include/Widget/Nested/Stale.h': b'removed',
+        })
+        sibling = source / 'include/Kept/MixedCase.h'
+        timestamp = sibling.stat().st_mtime_ns
+        payloads = retained | {
+            'include/widget/Stable.h': b'unchanged bytes',
+            'include/widget/nested/New.h': b'added',
+        }
+        self.stage_payloads(warm, payloads)
+        fresh = self.stage_payloads(cold, payloads)
+
+        def names_and_bytes(tree):
+            return {path.relative_to(tree).as_posix(): path.read_bytes() if path.is_file() else None
+                    for path in tree.rglob('*')}
+
+        self.assertEqual(names_and_bytes(source), names_and_bytes(fresh))
+        self.assertEqual(sibling.stat().st_mtime_ns, timestamp)
+        self.assertEqual((warm / 'manifest.json').read_bytes(), (cold / 'manifest.json').read_bytes())
+
+    def test_worker_refuses_case_alias_replacement_with_unowned_entries(self):
+        cache = self.root / 'cache'
+        cache.mkdir()
+        source = self.stage_payloads(cache, {'include/Widget/old.h': b'prior content'})
+        if not (source / 'include/widget').is_dir():
+            self.skipTest('Needs case-insensitive cache lookup')
+        previous = (cache / 'manifest.json').read_bytes()
+        extra = source / 'include/Widget/LocalOnly'
+        extra.mkdir()
+        with self.assertRaisesRegex(ValueError, 'Cannot change spelling of unowned source cache directory'):
+            self.stage_payloads(cache, {'include/widget/new.h': b'new content'})
+        self.assertEqual((cache / 'manifest.json').read_bytes(), previous)
+        self.assertEqual({entry.name for entry in (source / 'include').iterdir()}, {'Widget'})
+        self.assertEqual({entry.name for entry in extra.parent.iterdir()}, {'old.h', 'LocalOnly'})
+        self.assertEqual((extra.parent / 'old.h').read_bytes(), b'prior content')
+
+    def test_worker_retries_case_alias_replacement_after_install_interruption(self):
+        cache = self.root / 'cache'
+        cache.mkdir()
+        source = self.stage_payloads(cache, {'include/Widget/a.h': b'old content'})
+        if not (source / 'include/widget').is_dir():
+            self.skipTest('Needs case-insensitive cache lookup')
+        renamed = {'include/widget/a.h': b'new content', 'include/widget/b.h': b'added'}
+        replace = os.replace
+
+        def interrupt_after_move(old, new):
+            replace(old, new)
+            if new == source / 'include/widget/a.h':
+                raise OSError('interrupted source update')
+
+        with mock.patch.object(worker.os, 'replace', side_effect=interrupt_after_move):
+            with self.assertRaisesRegex(OSError, 'interrupted source update'):
+                self.stage_payloads(cache, renamed)
+        self.assertEqual({entry.name for entry in (source / 'include').iterdir()}, {'widget'})
+        self.assertEqual((source / 'include/widget/a.h').read_bytes(), b'new content')
+
+        self.stage_payloads(cache, renamed)
+        self.assertEqual({entry.name for entry in (source / 'include').iterdir()}, {'widget'})
+        self.assertEqual({path.relative_to(source).as_posix(): path.read_bytes()
+                          for path in source.rglob('*') if path.is_file()}, renamed)
+        self.assertEqual(set(json.loads((cache / 'manifest.json').read_text(encoding='utf-8'))), set(renamed))
 
     def test_worker_recovers_only_its_interrupted_source_probe(self):
         with tempfile.TemporaryDirectory(dir=self.root) as directory:
@@ -711,13 +783,8 @@ class CollectionTests(unittest.TestCase):
         project, members = gci.collection_members([self.app, self.lib])
         archive = self.root / 'collection.tar.gz'
         digest, _ = gci.snapshot_collection(project, members, archive)
-        code = (SCRIPTS / 'worker.py').read_text(encoding='utf-8').split("if __name__ == '__main__':")[0]
-        code += ('\ncache=Path(sys.argv[1]); cache.mkdir(); source=stage_source(cache,sys.argv[2]); '
-                 'print(safe_path(source, sys.argv[3]))\n')
         cache = self.root / 'cache'
-        with archive.open('rb') as source:
-            result = subprocess.run([sys.executable, '-c', code, str(cache), digest, project], stdin=source,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        result = stage_archive(cache, archive, digest, project)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.assertEqual((cache / 'source/lib/lib.h').read_text(encoding='utf-8'), 'uncommitted header')
         self.assertTrue((cache / 'source/app/CMakeLists.txt').is_file())

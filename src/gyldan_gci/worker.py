@@ -187,12 +187,12 @@ def source_cache_probe(source, parent):
         remove_cache_probe(source)
 
 
-def verify_cache_paths(source, directories, manifest):
+def verify_cache_paths(source, directories, manifest, previous):
     """Check incoming names against the directory policies in the live cache."""
     if source.is_symlink():
         raise ValueError('Symlink in owned cache')
     if not source.is_dir():
-        return set()
+        return set(), []
 
     children = {directory: {} for directory in directories}
     for directory in sorted(directories):
@@ -203,6 +203,35 @@ def verify_cache_paths(source, directories, manifest):
         children[path.parent][path.name] = False
 
     retained = set()
+    replaced = []
+    previous_directories = None
+
+    def check_owned_subtree(directory):
+        if directory.relative_to(source).as_posix() not in previous_directories:
+            return False
+        for entry in directory.iterdir():
+            if entry.is_symlink():
+                return False
+            if entry.is_dir():
+                if not check_owned_subtree(entry):
+                    return False
+            elif not entry.is_file() or entry.relative_to(source).as_posix() not in previous:
+                return False
+        return True
+
+    def verify_directory_replacement(child, status, existing):
+        nonlocal previous_directories
+        # Match the alias by identity; the filesystem determines which names
+        # alias, while enumeration gives the spelling recorded by the cache.
+        matches = [child.parent / name for name in existing
+                   if os.path.samestat((child.parent / name).lstat(), status)]
+        if previous_directories is None:
+            previous_directories = {parent.as_posix() for name in previous
+                                    for parent in PurePosixPath(name).parents}
+        if len(matches) != 1 or not check_owned_subtree(matches[0]):
+            raise ValueError('Cannot change spelling of unowned source cache directory: ' +
+                             child.relative_to(source).as_posix())
+        replaced.append(child)
 
     def verify_directory(relative, destination, live):
         entries = children[relative]
@@ -213,9 +242,13 @@ def verify_cache_paths(source, directories, manifest):
                 child = safe_path(destination, name)
                 if child.is_dir():
                     status = child.stat()
-                    retained.add((status.st_dev, status.st_ino))
-                    verify_directory(relative / name, child, live=True)
-                    continue
+                    if name in existing:
+                        retained.add((status.st_dev, status.st_ino))
+                        verify_directory(relative / name, child, live=True)
+                        continue
+                    # Remove the old wholly owned subtree through stale-file
+                    # cleanup. Probe the new directory as a fresh child.
+                    verify_directory_replacement(child, status, existing)
             if directory:
                 future[name] = relative / name
 
@@ -244,7 +277,7 @@ def verify_cache_paths(source, directories, manifest):
             verify_directory(path, probe / name, live=False)
 
     verify_directory(PurePosixPath('.'), source, live=True)
-    return retained
+    return retained, replaced
 
 
 def stage_source(cache, expected_hash):
@@ -297,10 +330,10 @@ def stage_source(cache, expected_hash):
         for name, item in manifest.items():
             if item['sha256'] != received[name] or item['mode'] not in (0o644, 0o755):
                 raise ValueError('Snapshot content hash/mode mismatch')
-        retained = verify_cache_paths(source, directories, manifest)
-        source.mkdir(exist_ok=True)
         previous_file = cache / 'manifest.json'
         previous = json.loads(previous_file.read_text(encoding='utf-8')) if previous_file.exists() else {}
+        retained, replaced = verify_cache_paths(source, directories, manifest, previous)
+        source.mkdir(exist_ok=True)
         # Claim incoming paths before moving bytes into the live tree. An
         # interrupted run then leaves enough ownership information for retry.
         if set(manifest) - set(previous):
@@ -320,6 +353,10 @@ def stage_source(cache, expected_hash):
                 except OSError:
                     break
                 parent = parent.parent
+        for directory in replaced:
+            if os.path.lexists(directory):
+                raise ValueError('Could not remove old spelling of source cache directory: ' +
+                                 directory.relative_to(source).as_posix())
         changed = 0
         for name, item in manifest.items():
             destination = safe_path(source, name)
