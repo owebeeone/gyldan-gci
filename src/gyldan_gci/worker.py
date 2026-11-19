@@ -9,6 +9,7 @@ import os
 from pathlib import Path, PurePosixPath
 import platform
 import re
+import secrets
 import shutil
 import signal
 import struct
@@ -75,6 +76,22 @@ def mount_info(path, columns, env, deadline):
     return mount.stdout.strip()
 
 
+def require_build_storage(mount, directories, env, deadline):
+    checked = {mount}
+    for directory in directories:
+        existing = directory.resolve()
+        if not existing.is_relative_to(mount):
+            raise ValueError('Build storage escapes the configured mount: ' + str(directory))
+        # findmnt needs an existing path. A directory not yet made will
+        # inherit the mount of its nearest existing ancestor.
+        while not existing.exists():
+            existing = existing.parent
+        if existing not in checked:
+            if mount_info(existing, 'TARGET', env, deadline) != str(mount):
+                raise ValueError('Build storage is on a different mount: ' + str(directory))
+            checked.add(existing)
+
+
 @contextmanager
 def build_slot(root, required_mount, deadline):
     if not required_mount:
@@ -113,7 +130,8 @@ def run_fixture_tests(args, source, env, deadline, settings, result, junit):
 
 def safe_path(base, name):
     relative = PurePosixPath(name)
-    if not name or relative.is_absolute() or '..' in relative.parts or ':' in name or '\\' in name:
+    if (not relative.parts or relative.as_posix() != name or relative.is_absolute()
+            or '..' in relative.parts or ':' in name or '\\' in name):
         raise ValueError('Unsafe snapshot path')
     path = base.joinpath(*relative.parts)
     if not path.resolve().is_relative_to(base.resolve()):
@@ -123,17 +141,120 @@ def safe_path(base, name):
     return path
 
 
-def write_cache_manifest(path, manifest):
+def write_cache_json(path, content):
     temporary = path.with_suffix('.json.new')
-    temporary.write_text(json.dumps(manifest, sort_keys=True), encoding='utf-8')
+    temporary.write_text(json.dumps(content, sort_keys=True), encoding='utf-8')
     temporary.replace(path)
+
+
+PROBE_PREFIX = '.gci-path-check-'
+PROBE_RECORD = '.gci-path-check.json'
+
+
+def remove_cache_probe(source):
+    record = source.parent / PROBE_RECORD
+    if not record.exists():
+        return
+    name = json.loads(record.read_text(encoding='utf-8'))
+    if not isinstance(name, str):
+        raise ValueError('Invalid source cache probe record')
+    probe = safe_path(source, name)
+    if not re.fullmatch(re.escape(PROBE_PREFIX) + '[0-9a-f]{16}', probe.name):
+        raise ValueError('Invalid source cache probe record')
+    if probe.exists():
+        shutil.rmtree(probe)
+    record.unlink()
+
+
+@contextmanager
+def source_cache_probe(source, parent):
+    record = source.parent / PROBE_RECORD
+    while True:
+        probe = parent / (PROBE_PREFIX + secrets.token_hex(8))
+        if not os.path.lexists(probe):
+            break
+    # A killed worker can leave this directory under the live source path.
+    # Record its ownership outside source before creating any placeholders.
+    write_cache_json(record, probe.relative_to(source).as_posix())
+    try:
+        probe.mkdir(mode=0o700)
+    except FileExistsError:
+        record.unlink()
+        raise
+    try:
+        yield probe
+    finally:
+        remove_cache_probe(source)
+
+
+def verify_cache_paths(source, directories, manifest):
+    """Check incoming names against the directory policies in the live cache."""
+    if source.is_symlink():
+        raise ValueError('Symlink in owned cache')
+    if not source.is_dir():
+        return set()
+
+    children = {directory: {} for directory in directories}
+    for directory in sorted(directories):
+        if directory.parts:
+            children[directory.parent][directory.name] = True
+    for name in manifest:
+        path = PurePosixPath(name)
+        children[path.parent][path.name] = False
+
+    retained = set()
+
+    def verify_directory(relative, destination, live):
+        entries = children[relative]
+        existing = {entry.name for entry in destination.iterdir()} if live else set()
+        future = {}
+        for name, directory in entries.items():
+            if live and directory:
+                child = safe_path(destination, name)
+                if child.is_dir():
+                    status = child.stat()
+                    retained.add((status.st_dev, status.st_ino))
+                    verify_directory(relative / name, child, live=True)
+                    continue
+            if directory:
+                future[name] = relative / name
+
+        # Directory listings prove that exact names already coexist. Probe
+        # new siblings in a scratch child to inherit the directory's policy.
+        if future or entries.keys() - existing:
+            if live:
+                with source_cache_probe(source, destination) as probe:
+                    create_probe_entries(probe, relative, future)
+            else:
+                create_probe_entries(destination, relative, future)
+
+    def create_probe_entries(probe, relative, future):
+        for name, directory in children[relative].items():
+            entry = probe / name
+            try:
+                if directory:
+                    entry.mkdir()
+                else:
+                    with entry.open('xb'):
+                        pass
+            except FileExistsError as error:
+                raise ValueError('Colliding snapshot path in source cache: ' +
+                                 (relative / name).as_posix()) from error
+        for name, path in future.items():
+            verify_directory(path, probe / name, live=False)
+
+    verify_directory(PurePosixPath('.'), source, live=True)
+    return retained
 
 
 def stage_source(cache, expected_hash):
     """Validate every payload before synchronizing our owned source tree."""
+    source = cache / 'source'
+    remove_cache_probe(source)
     with tempfile.TemporaryDirectory(prefix='incoming-', dir=cache) as temporary:
         staging = Path(temporary)
         manifest, received = None, {}
+        directories = {PurePosixPath('.')}
         with tarfile.open(fileobj=sys.stdin.buffer, mode='r|gz') as archive:
             for member in archive:
                 if not member.isfile():
@@ -150,15 +271,23 @@ def stage_source(cache, expected_hash):
                 if name in received:
                     raise ValueError('Duplicate source entry')
                 destination = safe_path(staging, name)
-                destination.parent.mkdir(parents=True, exist_ok=True)
                 digest = hashlib.sha256()
-                with destination.open('wb') as output:
-                    while True:
-                        chunk = stream.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        digest.update(chunk)
-                        output.write(chunk)
+                # Create each distinct logical entry exclusively. The worker
+                # filesystem decides whether two spellings alias.
+                try:
+                    for parent in reversed(PurePosixPath(name).parents):
+                        if parent not in directories:
+                            staging.joinpath(*parent.parts).mkdir()
+                            directories.add(parent)
+                    with destination.open('xb') as output:
+                        while True:
+                            chunk = stream.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            digest.update(chunk)
+                            output.write(chunk)
+                except FileExistsError as error:
+                    raise ValueError('Colliding snapshot path: ' + name) from error
                 received[name] = digest.hexdigest()
         if not isinstance(manifest, dict) or set(manifest) != set(received):
             raise ValueError('Snapshot manifest does not match archive')
@@ -168,14 +297,14 @@ def stage_source(cache, expected_hash):
         for name, item in manifest.items():
             if item['sha256'] != received[name] or item['mode'] not in (0o644, 0o755):
                 raise ValueError('Snapshot content hash/mode mismatch')
-        source = cache / 'source'
+        retained = verify_cache_paths(source, directories, manifest)
         source.mkdir(exist_ok=True)
         previous_file = cache / 'manifest.json'
         previous = json.loads(previous_file.read_text(encoding='utf-8')) if previous_file.exists() else {}
         # Claim incoming paths before moving bytes into the live tree. An
         # interrupted run then leaves enough ownership information for retry.
         if set(manifest) - set(previous):
-            write_cache_manifest(previous_file, previous | manifest)
+            write_cache_json(previous_file, previous | manifest)
         # Remove only files claimed by our cache, never host directories.
         for name in set(previous) - set(manifest):
             destination = safe_path(source, name)
@@ -184,6 +313,9 @@ def stage_source(cache, expected_hash):
             parent = destination.parent
             while parent != source:
                 try:
+                    status = parent.stat()
+                    if (status.st_dev, status.st_ino) in retained:
+                        break
                     parent.rmdir()
                 except OSError:
                     break
@@ -200,7 +332,7 @@ def stage_source(cache, expected_hash):
             if os.name != 'nt':
                 destination.chmod(item['mode'])
             changed += 1
-        write_cache_manifest(previous_file, manifest)
+        write_cache_json(previous_file, manifest)
         emit('SOURCE ' + str(len(manifest)) + ' files, ' + str(changed) + ' changed')
         return source
 
@@ -419,24 +551,11 @@ def execute(request, result):
     for name in (request['repository'], target['name']):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name):
             raise ValueError('Unsafe cache name')
+    for preset in presets:
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', preset):
+            raise ValueError('Unsafe preset name')
     root = Path(target.get('cache', '~/.gci/cache')).expanduser().resolve()
     required_mount = target.get('build_mount')
-    if required_mount:
-        path = Path(required_mount).expanduser().resolve()
-        if (not path.is_dir() or not root.is_relative_to(path)
-                or mount_info(path, 'TARGET', env, deadline) != str(path)
-                or mount_info(path, 'MAJ:MIN', env, deadline)
-                == mount_info('/', 'MAJ:MIN', env, deadline)):
-            raise ValueError('Build cache must be on the configured non-system mount: ' + str(path))
-        # Keep build tools that honor the standard scratch and cache variables
-        # on the build mount even when the login defaults point at the OS disk.
-        scratch, tool_cache, pip_cache = (root / name for name in ('tmp', 'tool-cache', 'pip-cache'))
-        for directory in (scratch, tool_cache, pip_cache):
-            if not directory.resolve().is_relative_to(path):
-                raise ValueError('Build storage escapes the configured mount: ' + str(directory))
-        scratch.mkdir(parents=True, exist_ok=True)
-        env.update(TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch),
-                   XDG_CACHE_HOME=str(tool_cache), PIP_CACHE_DIR=str(pip_cache))
     # A compiler/configuration change must not silently reuse CMake's old compiler.
     settings = {key: target.get(key) for key in
                 ('env', 'path_prepend', 'cmake', 'ctest', 'configure_args', 'expect')}
@@ -447,6 +566,25 @@ def execute(request, result):
         settings['abi_configurations'] = configurations
     settings_hash = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:16]
     cache = root / request['repository'] / target['name'] / settings_hash
+    install = target.get('install', True)
+    if required_mount:
+        mount = Path(required_mount).expanduser().resolve()
+        if (not mount.is_dir() or not root.is_relative_to(mount)
+                or mount_info(mount, 'TARGET', env, deadline) != str(mount)
+                or mount_info(mount, 'MAJ:MIN', env, deadline)
+                == mount_info('/', 'MAJ:MIN', env, deadline)):
+            raise ValueError('Build cache must be on the configured non-system mount: ' + str(mount))
+        # Keep build tools that honor the standard scratch and cache variables
+        # on the build mount even when the login defaults point at the OS disk.
+        scratch, tool_cache, pip_cache = (root / name for name in ('tmp', 'tool-cache', 'pip-cache'))
+        destinations = [root, scratch, tool_cache, pip_cache, cache, cache / 'source']
+        destinations.extend(cache / 'build' / preset for preset in presets)
+        if install:
+            destinations.extend(cache / 'install' / preset / request['snapshot'] for preset in presets)
+        require_build_storage(mount, destinations, env, deadline)
+        scratch.mkdir(parents=True, exist_ok=True)
+        env.update(TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch),
+                   XDG_CACHE_HOME=str(tool_cache), PIP_CACHE_DIR=str(pip_cache))
     cache.mkdir(parents=True, exist_ok=True)
     marker = cache / '.gci-owned'
     identity = json.dumps([request['repository'], target['name'], settings_hash])
@@ -474,8 +612,6 @@ def execute(request, result):
         result['snapshot'] = request['snapshot']
         result['presets'] = []
         for preset in presets:
-            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', preset):
-                raise ValueError('Unsafe preset name')
             build = cache / 'build' / preset
             configuration = configurations.get(preset, preset.capitalize())
             args = [cmake, '--preset', preset, '-S', source, '-B', build,
@@ -519,7 +655,7 @@ def execute(request, result):
             else:
                 command(test_args + ['--output-junit', str(build / 'gci-tests.xml')], source, env, deadline)
             result['presets'].append(preset_result)
-            if target.get('install', True):
+            if install and preset_result['status'] == 'passed':
                 command([cmake, '--install', build, '--config', configuration,
                          '--prefix', cache / 'install' / preset / request['snapshot']], source, env, deadline)
         result['status'] = ('passed' if all(row['status'] == 'passed' for row in result['presets'])

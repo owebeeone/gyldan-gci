@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import base64
+from contextlib import nullcontext
 import gzip
+import hashlib
 import importlib.util
 import io
 import json
@@ -41,27 +43,34 @@ class WorkerResultTests(unittest.TestCase):
                 (root / name).mkdir()
             request = {'action': 'test', 'repository': 'fixture', 'snapshot': 'test',
                        'target': {'name': 'pi', 'cache': directory, 'presets': ['debug'],
-                                  'install': False, 'test_environments': {
+                                  'test_environments': {
                                       name: {'fixture_root': str(root / name),
                                              'filesystem': 'btrfs' if name == 'unmounted' else name}
                                       for name in names}}}
-            result = {}
-            with mock.patch.object(worker, 'stage_source', return_value=root), \
-                    mock.patch.object(worker, 'compiler_metadata', return_value={}), \
-                    mock.patch.object(worker, 'verify_environment'), \
-                    mock.patch.object(worker, 'mount_info', side_effect=['xfs', 'ext4', 'btrfs']), \
-                    mock.patch.object(worker, 'emit'), mock.patch.object(worker, 'command') as run:
-                worker.execute(request, result)
-            calls = run.call_args_list
-            self.assertEqual(sum('--build' in call.args[0] for call in calls), 1)
-            tests = [call for call in calls if '--test-dir' in call.args[0]]
-            self.assertEqual([Path(call.args[0][-1]).name for call in tests],
-                             ['gci-tests-xfs.xml', 'gci-tests-btrfs.xml'])
-            self.assertEqual([Path(call.args[2]['TMPDIR']).parent for call in tests],
-                             [root / 'xfs', root / 'btrfs'])
-            self.assertEqual([row['status'] for row in result['presets'][0]['test_environments']],
-                             ['passed', 'failed', 'passed'])
-            self.assertEqual(result['status'], 'failed')
+            for mismatch in (True, False):
+                with self.subTest(mismatch=mismatch):
+                    result = {}
+                    filesystems = ['xfs', 'ext4' if mismatch else 'btrfs', 'btrfs']
+                    with mock.patch.object(worker, 'stage_source', return_value=root), \
+                            mock.patch.object(worker, 'compiler_metadata', return_value={}), \
+                            mock.patch.object(worker, 'verify_environment'), \
+                            mock.patch.object(worker, 'mount_info', side_effect=filesystems), \
+                            mock.patch.object(worker, 'emit'), mock.patch.object(worker, 'command') as run:
+                        worker.execute(request, result)
+                    calls = run.call_args_list
+                    self.assertEqual(sum('--build' in call.args[0] for call in calls), 1)
+                    tests = [call for call in calls if '--test-dir' in call.args[0]]
+                    tested_names = [name for name in names if not mismatch or name != 'unmounted']
+                    self.assertEqual([Path(call.args[0][-1]).name for call in tests],
+                                     ['gci-tests-' + name + '.xml' for name in tested_names])
+                    self.assertEqual([Path(call.args[2]['TMPDIR']).parent for call in tests],
+                                     [root / name for name in tested_names])
+                    statuses = ['passed', 'failed' if mismatch else 'passed', 'passed']
+                    self.assertEqual(
+                        [row['status'] for row in result['presets'][0]['test_environments']], statuses)
+                    self.assertEqual(result['status'], 'failed' if mismatch else 'passed')
+                    self.assertEqual(sum('--install' in call.args[0] for call in calls),
+                                     0 if mismatch else 1)
 
     def test_missing_build_mount_refuses_to_create_cache(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -74,6 +83,47 @@ class WorkerResultTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'non-system mount'):
                     worker.execute(request, {})
             self.assertFalse(cache.exists())
+
+    def test_build_storage_checks_effective_mount_before_creating_destinations(self):
+        for nested in ('cache', 'scratch', None):
+            with self.subTest(nested=nested), tempfile.TemporaryDirectory() as directory:
+                mount = Path(directory).resolve()
+                cache = mount / 'cache'
+                scratch = cache / 'tmp'
+                submount = None
+                if nested is not None:
+                    submount = cache if nested == 'cache' else scratch
+                    submount.mkdir(parents=True)
+                request = {'action': 'test', 'repository': 'fixture', 'snapshot': 'test',
+                           'target': {'name': 'pi', 'cache': str(cache),
+                                      'build_mount': str(mount), 'presets': ['debug']}}
+
+                def mounted(path, columns, env, deadline):
+                    if columns == 'MAJ:MIN':
+                        return '8:1' if Path(path) == mount else '8:0'
+                    existing = Path(path)
+                    self.assertTrue(existing.exists())
+                    if submount is not None and existing.is_relative_to(submount):
+                        return str(submount)
+                    return str(mount)
+
+                result = {}
+                with mock.patch.object(worker, 'mount_info', side_effect=mounted), \
+                        mock.patch.object(worker, 'build_slot', return_value=nullcontext()), \
+                        mock.patch.object(worker, 'stage_source', return_value=mount) as stage, \
+                        mock.patch.object(worker, 'compiler_metadata', return_value={}), \
+                        mock.patch.object(worker, 'verify_environment'), \
+                        mock.patch.object(worker, 'emit'), mock.patch.object(worker, 'command') as run:
+                    if submount is None:
+                        worker.execute(request, result)
+                        self.assertEqual(result['status'], 'passed')
+                        build = next(call for call in run.call_args_list if '--build' in call.args[0])
+                        self.assertEqual(build.args[2]['TMPDIR'], str(scratch))
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'Build storage is on a different mount'):
+                            worker.execute(request, result)
+                        stage.assert_not_called()
+                        self.assertFalse((cache / 'fixture').exists())
 
     def test_cleanup_failure_overrides_completed_work(self):
         request = {'target': {'name': 'local-cleanup-regression'}}
@@ -330,6 +380,125 @@ class SnapshotTests(unittest.TestCase):
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((cache / 'source').exists())
+
+    def stage_payloads(self, cache, payloads):
+        archive = io.BytesIO()
+        manifest = {name: {'sha256': hashlib.sha256(data).hexdigest(), 'mode': 0o644}
+                    for name, data in payloads.items()}
+        canonical = json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()
+        with tarfile.open(fileobj=archive, mode='w:gz') as stream:
+            entries = [('source/' + name, data) for name, data in payloads.items()]
+            entries.append(('manifest.json', canonical))
+            for name, data in entries:
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                stream.addfile(info, io.BytesIO(data))
+        archive.seek(0)
+        digest = hashlib.sha256(canonical).hexdigest()
+        with mock.patch.object(worker.sys, 'stdin', mock.Mock(buffer=archive)):
+            return worker.stage_source(cache, digest)
+
+    def test_worker_uses_staging_filesystem_to_validate_distinct_path_names(self):
+        (self.root / 'CaseCheck').touch()
+        insensitive = (self.root / 'casecheck').exists()
+        for names in (('include/Header.h', 'include/header.h'),
+                      ('Assets/front.txt', 'assets/back.txt')):
+            with self.subTest(names=names), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                cache = Path(directory)
+                retained = Path(names[0]).parent
+                prior = {'notes.txt': b'prior notes', (retained / 'old.txt').as_posix(): b'old'}
+                source = self.stage_payloads(cache, prior)
+                directory_id = (source / retained).stat().st_ino
+                manifest = cache / 'manifest.json'
+                prior_manifest = manifest.read_bytes()
+                payloads = dict(zip(names, (b'first', b'second')))
+                if insensitive:
+                    with self.assertRaisesRegex(ValueError, 'Colliding snapshot path'):
+                        self.stage_payloads(cache, payloads)
+                    self.assertEqual(manifest.read_bytes(), prior_manifest)
+                else:
+                    self.stage_payloads(cache, payloads)
+                    self.assertEqual((source / retained).stat().st_ino, directory_id)
+                self.assertEqual(
+                    {path.relative_to(source).as_posix(): path.read_bytes()
+                     for path in source.rglob('*') if path.is_file()},
+                    prior if insensitive else payloads)
+
+    def test_worker_checks_warm_destination_policies_before_refresh(self):
+        (self.root / 'CaseCheck').touch()
+        if (self.root / 'casecheck').exists():
+            self.skipTest('Needs case-sensitive staging')
+        for parent, names in (
+                ('.', ('Header.h', 'header.h')),
+                ('include', ('include/Header.h', 'include/header.h')),
+                ('include', ('include/new/Assets/front.txt', 'include/new/assets/back.txt'))):
+            with self.subTest(parent=parent, names=names), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                cache = Path(directory)
+                prior = {(Path(parent) / 'old.txt').as_posix(): b'prior content'}
+                source = self.stage_payloads(cache, prior)
+                live_parent = source / parent
+                manifest = cache / 'manifest.json'
+                prior_manifest = manifest.read_bytes()
+                open_path, make_directory = Path.open, Path.mkdir
+
+                def lookup(path):
+                    # Model one destination directory whose new children
+                    # inherit case-insensitive lookup, unlike staging.
+                    if path.is_relative_to(live_parent):
+                        parts = path.relative_to(live_parent).parts
+                        if parts and parts[0].startswith('.gci-path-check-'):
+                            return live_parent.joinpath(parts[0], *(name.lower() for name in parts[1:]))
+                    return path
+
+                with mock.patch.object(Path, 'open', lambda path, *a, **kw: open_path(lookup(path), *a, **kw)), \
+                        mock.patch.object(Path, 'mkdir',
+                                          lambda path, *a, **kw: make_directory(lookup(path), *a, **kw)):
+                    with self.assertRaisesRegex(ValueError, 'Colliding snapshot path in source cache'):
+                        self.stage_payloads(cache, dict(zip(names, (b'first', b'second'))))
+                self.assertEqual(manifest.read_bytes(), prior_manifest)
+                self.assertEqual([item.name for item in live_parent.iterdir()], ['old.txt'])
+                self.assertEqual((live_parent / 'old.txt').read_bytes(), b'prior content')
+
+    def test_worker_can_change_a_cached_path_between_file_and_directory(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            cache = Path(directory)
+            source = self.stage_payloads(cache, {'include': b'original file'})
+            self.stage_payloads(cache, {'include/header.h': b'header content'})
+            self.assertEqual((source / 'include/header.h').read_bytes(), b'header content')
+            self.stage_payloads(cache, {'include': b'replacement file'})
+            self.assertEqual((source / 'include').read_bytes(), b'replacement file')
+
+    def test_worker_recovers_only_its_interrupted_source_probe(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            cache = Path(directory)
+            source_name = 'include/.gci-path-check-0123456789abcdef/notes.txt'
+            prior = {'include/old.txt': b'prior content', source_name: b'repository file'}
+            source = self.stage_payloads(cache, prior)
+            manifest = cache / 'manifest.json'
+            prior_manifest = manifest.read_bytes()
+            record = cache / worker.PROBE_RECORD
+            remove = worker.remove_cache_probe
+
+            def interrupt_cleanup(path):
+                if record.exists():
+                    raise SystemExit('probe interrupted before cleanup')
+                remove(path)
+
+            with mock.patch.object(worker, 'remove_cache_probe', side_effect=interrupt_cleanup), \
+                    mock.patch.object(worker.secrets, 'token_hex',
+                                      side_effect=['0123456789abcdef', 'fedcba9876543210']):
+                with self.assertRaisesRegex(SystemExit, 'probe interrupted'):
+                    self.stage_payloads(cache, prior | {'include/new.txt': b'new source'})
+
+            probe = source / json.loads(record.read_text(encoding='utf-8'))
+            self.assertTrue((probe / 'new.txt').is_file())
+            self.assertEqual(manifest.read_bytes(), prior_manifest)
+            self.assertFalse((source / 'include/new.txt').exists())
+            self.stage_payloads(cache, prior)
+            self.assertFalse(probe.exists())
+            self.assertFalse(record.exists())
+            self.assertEqual(manifest.read_bytes(), prior_manifest)
+            self.assertEqual({name: (source / name).read_bytes() for name in prior}, prior)
 
     def test_unsafe_remote_host_is_rejected(self):
         with self.assertRaises(ValueError):

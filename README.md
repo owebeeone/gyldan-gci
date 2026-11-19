@@ -112,9 +112,10 @@ others eligible to run. A platform with no test environments runs CTest once.
 
 The Pi example keeps its cache and build scratch on external XFS and tests on
 XFS and Btrfs. The optional Linux `build_mount` requires the configured cache
-to be under a mounted filesystem distinct from the system root. GCI uses
-that cache for compiler scratch and tool and pip caches, and serializes
-configure and build across requests using the same cache root.
+to be on a mount distinct from the system root. GCI checks the effective mount
+of the cache, source, build, install and scratch directories, including the
+tool and pip caches. It refuses paths on a different nested mount and
+serializes configure and build across requests using the same cache root.
 
 `--parallel` and `--sequential` are mutually exclusive argparse flags. Parallel
 execution is the default. `--max-workers` caps concurrent platforms; per-host
@@ -140,15 +141,21 @@ does not compile a project and is not evidence of a successful project build.
 3. Compress one source snapshot and a SHA-256 manifest. Stream the same payload
    to every worker over SSH, directly to local Python, or through WSL. Worker
    code goes through stdin so Windows SSH command-line limits do not truncate it.
-4. Verify the manifest and all file hashes before updating a private owned cache.
-   Replace changed source files, preserve unchanged timestamps, and remove only
-   files recorded in the previous source manifest. Remote reference repos and
-   scratch directories are never used as build destinations.
+4. Verify the manifest, all file hashes and that source paths are distinct on
+   the worker filesystem before updating a private owned cache. When reusing a
+   cache, probe new names in temporary directories that inherit the affected
+   source directory's lookup policy. WSL 1 does not inherit per-directory
+   NTFS case settings, so a probe there can reject names the live directory
+   would otherwise distinguish. Replace changed source files, preserve
+   unchanged timestamps, and remove only files recorded in the previous
+   source manifest. Remote reference repos and scratch directories are never
+   used as build destinations.
 5. For each configured preset (normally Debug and Release), configure, verify
-   compiler expectations, build, run CTest with `--no-tests=error`, and install
-   the package into a snapshot-specific prefix. Presets must enable the project
-   tests. Package-consumer and source-consumer checks should be CTest tests in
-   the project so local runs and GitHub Actions execute the same checks.
+   compiler expectations, build, and run CTest with `--no-tests=error`. Once all
+   selected test environments for the preset pass, install the package into a
+   snapshot-specific prefix. Presets must enable the project tests.
+   Package-consumer and source-consumer checks should be CTest tests in the
+   project so local runs and GitHub Actions execute the same checks.
 6. Print platform completion as it arrives and write a combined JSON summary
    plus separate full logs under `~/.gci/runs/` on the controller. JUnit files
    remain in each worker's build directory.
@@ -207,8 +214,10 @@ of a collection run records the project and every member.
 Cache locks prevent simultaneous runs from changing the same platform's source
 and build tree. An interrupted process may leave a lock; check the recorded PID
 and host before removing it manually. Do not clear a lock belonging to a live
-run. Compiler/configuration changes select a separate cache. Build caches and
-per-run source archives are retained for diagnosis; prune them when idle.
+run. After lock recovery, the next run removes any recorded source path probe
+before refreshing or building the source. Compiler/configuration changes select
+a separate cache. Build caches and per-run source archives are retained for
+diagnosis; prune them when idle.
 
 SSH must be reachable from the controller, not just from one central machine.
 Private configs can differ between machines to account for SSH aliases, keys,
