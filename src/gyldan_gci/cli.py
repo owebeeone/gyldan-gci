@@ -20,6 +20,8 @@ import tarfile
 import tempfile
 import time
 
+from gyldan_gci.worker import test_environments
+
 EXCLUDED = {'.git', 'scratch', 'build', 'dist', 'node_modules', '__pycache__',
             '.venv', '.pytest_cache', '.gci', '_gci_deps'}
 RESULT_PREFIX = 'GCI_RESULT='
@@ -330,6 +332,7 @@ def main():
     parser.add_argument('--dependency', action='append', default=[], metavar='NAME=PATH',
                         help='Include an explicit dependency working tree; repeat as needed')
     parser.add_argument('--platforms', help='Comma-separated platform names from private config')
+    parser.add_argument('--test-environments', help='Comma-separated test environments on each selected platform')
     execution = parser.add_mutually_exclusive_group()
     execution.add_argument('--parallel', action='store_true', help='Run selected platforms concurrently (default)')
     execution.add_argument('--sequential', action='store_true', help='Run one platform at a time')
@@ -343,12 +346,25 @@ def main():
         if not all(selected):
             raise ValueError('--platforms must be a nonempty comma-separated list')
     targets = resolved_targets(config, selected)
+    selected_environments = None
+    if args.test_environments is not None:
+        if args.action != 'test':
+            raise ValueError('--test-environments applies to test runs')
+        selected_environments = list(dict.fromkeys(n.strip() for n in args.test_environments.split(',')))
+        if not all(selected_environments):
+            raise ValueError('--test-environments must be a nonempty comma-separated list')
     if args.max_workers is not None and args.max_workers < 1:
         raise ValueError('--max-workers must be positive')
     if args.sequential and args.max_workers is not None:
         raise ValueError('--max-workers only applies to parallel execution')
     if args.action == 'test':
         for name, target in targets.items():
+            environments = test_environments(target)
+            if selected_environments is not None:
+                missing = [item for item in selected_environments if item not in environments]
+                if missing:
+                    raise ValueError(name + ' has no test environment: ' + ', '.join(missing))
+                target['test_environments'] = {item: environments[item] for item in selected_environments}
             presets = target.get('presets', ['debug', 'release'])
             if not isinstance(presets, list) or not presets:
                 raise ValueError(name + ' needs a nonempty presets list for tests')
@@ -363,7 +379,9 @@ def main():
             print(name + ': ' + target.get('transport', 'ssh') + ', ' +
                   str(compiler.get('id', 'unspecified compiler')) + ' ' +
                   str(compiler.get('version', compiler.get('major', ''))) + ', presets=' +
-                  ','.join(target.get('presets', ['debug', 'release'])))
+                  ','.join(target.get('presets', ['debug', 'release'])) +
+                  (', test environments=' + ','.join(target['test_environments'])
+                   if target.get('test_environments') else ''))
         return 0
     if args.action == 'test':
         for name, target in targets.items():
@@ -433,6 +451,10 @@ def main():
     for result in summary['results']:
         if result.get('error'):
             print(result['target'] + ': ' + result['error'])
+        for preset in result.get('presets', []):
+            for run in preset.get('test_environments', []):
+                label = '/'.join((result['target'], preset['name'], run['name']))
+                print(label + ': ' + run['status'] + (': ' + run['error'] if 'error' in run else ''))
     return 0 if all(r['status'] == 'passed' for r in results) else 1
 
 

@@ -97,8 +97,24 @@ gyldan-gci probe --platforms rpi,win11-x64-ntfs,macos-arm
 gyldan-gci list
 gyldan-gci --dry-run
 gyldan-gci --platforms wsl-gcc,wsl-clang,rpi --max-workers 2
+gyldan-gci --platforms rpi --test-environments btrfs
 gyldan-gci --config /path/to/private/config.yml --repo /path/to/cpp-repo
 ```
+
+On Linux, a platform can define named `test_environments` in the private
+configuration. Each entry specifies an existing absolute `fixture_root` and
+an expected `filesystem` as reported by `findmnt`. GCI builds once per preset,
+then runs CTest once per selected environment using those artifacts. Each
+test run gets a fresh temporary directory on the checked filesystem and its
+own result and JUnit file. Omit `--test-environments` to select all configured
+environments. A filesystem mismatch fails that environment and leaves the
+others eligible to run. A platform with no test environments runs CTest once.
+
+The Pi example keeps its cache and build scratch on external XFS and tests on
+XFS and Btrfs. The optional Linux `build_mount` requires the configured cache
+to be under a mounted filesystem distinct from the system root. GCI uses
+that cache for compiler scratch and tool and pip caches, and serializes
+configure and build across requests using the same cache root.
 
 `--parallel` and `--sequential` are mutually exclusive argparse flags. Parallel
 execution is the default. `--max-workers` caps concurrent platforms; per-host

@@ -33,6 +33,48 @@ class WorkerResultTests(unittest.TestCase):
                 worker.execute(request, {})
         command.assert_not_called()
 
+    def test_one_build_runs_each_named_environment_even_after_a_fixture_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = ('xfs', 'unmounted', 'btrfs')
+            for name in names:
+                (root / name).mkdir()
+            request = {'action': 'test', 'repository': 'fixture', 'snapshot': 'test',
+                       'target': {'name': 'pi', 'cache': directory, 'presets': ['debug'],
+                                  'install': False, 'test_environments': {
+                                      name: {'fixture_root': str(root / name),
+                                             'filesystem': 'btrfs' if name == 'unmounted' else name}
+                                      for name in names}}}
+            result = {}
+            with mock.patch.object(worker, 'stage_source', return_value=root), \
+                    mock.patch.object(worker, 'compiler_metadata', return_value={}), \
+                    mock.patch.object(worker, 'verify_environment'), \
+                    mock.patch.object(worker, 'mount_info', side_effect=['xfs', 'ext4', 'btrfs']), \
+                    mock.patch.object(worker, 'emit'), mock.patch.object(worker, 'command') as run:
+                worker.execute(request, result)
+            calls = run.call_args_list
+            self.assertEqual(sum('--build' in call.args[0] for call in calls), 1)
+            tests = [call for call in calls if '--test-dir' in call.args[0]]
+            self.assertEqual([Path(call.args[0][-1]).name for call in tests],
+                             ['gci-tests-xfs.xml', 'gci-tests-btrfs.xml'])
+            self.assertEqual([Path(call.args[2]['TMPDIR']).parent for call in tests],
+                             [root / 'xfs', root / 'btrfs'])
+            self.assertEqual([row['status'] for row in result['presets'][0]['test_environments']],
+                             ['passed', 'failed', 'passed'])
+            self.assertEqual(result['status'], 'failed')
+
+    def test_missing_build_mount_refuses_to_create_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / 'cache'
+            target = {'name': 'pi', 'cache': str(cache), 'build_mount': str(root)}
+            request = {'action': 'test', 'repository': 'fixture', 'target': target}
+            with mock.patch.object(worker, 'mount_info', return_value='/'), \
+                    mock.patch.object(worker, 'emit'), mock.patch.object(worker, 'command'):
+                with self.assertRaisesRegex(ValueError, 'non-system mount'):
+                    worker.execute(request, {})
+            self.assertFalse(cache.exists())
+
     def test_cleanup_failure_overrides_completed_work(self):
         request = {'target': {'name': 'local-cleanup-regression'}}
         encoded = base64.b64encode(json.dumps(request).encode()).decode()

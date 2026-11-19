@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -48,6 +49,66 @@ def command(argv, cwd, env, deadline):
         raise ValueError('Command timed out')
     if code:
         raise ValueError('Command failed with exit status ' + str(code))
+
+
+def test_environments(target):
+    environments = target.get('test_environments')
+    if environments is None and 'test_environments' not in target:
+        return {}
+    if not isinstance(environments, dict) or not environments:
+        raise ValueError(target['name'] + ' needs a nonempty test_environments mapping')
+    for name, settings in environments.items():
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name):
+            raise ValueError(target['name'] + ' has an invalid test environment name')
+        if (not isinstance(settings, dict) or settings.keys() != {'fixture_root', 'filesystem'}
+                or not all(isinstance(value, str) and value.strip() for value in settings.values())):
+            raise ValueError(target['name'] + '/' + name + ' needs fixture_root and filesystem strings')
+    return environments
+
+
+def mount_info(path, columns, env, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError('Target deadline exceeded')
+    mount = subprocess.run(['findmnt', '--noheadings', '--output', columns, '--target', str(path)],
+                           env=env, capture_output=True, text=True, timeout=remaining, check=True)
+    return mount.stdout.strip()
+
+
+@contextmanager
+def build_slot(root, required_mount, deadline):
+    if not required_mount:
+        yield
+        return
+    import fcntl
+
+    with (root / '.build-slot').open('a') as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError('Target deadline exceeded waiting for the build slot') from None
+                time.sleep(min(remaining, 0.25))
+        yield
+
+
+def run_fixture_tests(args, source, env, deadline, settings, result, junit):
+    root = Path(settings['fixture_root']).expanduser()
+    if not root.is_absolute() or not root.is_dir():
+        raise ValueError('Fixture root must be an existing absolute directory: ' + str(root))
+    actual = mount_info(root.resolve(), 'FSTYPE', env, deadline)
+    result['filesystem'] = actual
+    expected = settings['filesystem']
+    if actual != expected:
+        raise ValueError('Expected fixture filesystem ' + expected + ', got ' + actual + ' at ' + str(root))
+    with tempfile.TemporaryDirectory(prefix='gci-', dir=root) as fixture:
+        path = Path(fixture).resolve()
+        test_env = dict(env, TMPDIR=str(path), TEMP=str(path), TMP=str(path),
+                        GYLDAN_FILES_EXPECT_FILESYSTEM=expected, GCI_TEST_REPORT=str(junit))
+        command(args, source, test_env, deadline)
 
 
 def safe_path(base, name):
@@ -326,6 +387,7 @@ def execute(request, result):
     presets = target.get('presets', ['debug', 'release'])
     if request['action'] == 'test' and (not isinstance(presets, list) or not presets):
         raise ValueError(target['name'] + ' needs a nonempty presets list for tests')
+    environments = test_environments(target) if request['action'] == 'test' else {}
     deadline = time.monotonic() + float(target.get('timeout', 1800))
     env = os.environ.copy()
     env.update({str(k): str(v) for k, v in target.get('env', {}).items()})
@@ -350,6 +412,23 @@ def execute(request, result):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name):
             raise ValueError('Unsafe cache name')
     root = Path(target.get('cache', '~/.gci/cache')).expanduser().resolve()
+    required_mount = target.get('build_mount')
+    if required_mount:
+        path = Path(required_mount).expanduser().resolve()
+        if (not path.is_dir() or not root.is_relative_to(path)
+                or mount_info(path, 'TARGET', env, deadline) != str(path)
+                or mount_info(path, 'MAJ:MIN', env, deadline)
+                == mount_info('/', 'MAJ:MIN', env, deadline)):
+            raise ValueError('Build cache must be on the configured non-system mount: ' + str(path))
+        # Keep build tools that honor the standard scratch and cache variables
+        # on the build mount even when the login defaults point at the OS disk.
+        scratch, tool_cache, pip_cache = (root / name for name in ('tmp', 'tool-cache', 'pip-cache'))
+        for directory in (scratch, tool_cache, pip_cache):
+            if not directory.resolve().is_relative_to(path):
+                raise ValueError('Build storage escapes the configured mount: ' + str(directory))
+        scratch.mkdir(parents=True, exist_ok=True)
+        env.update(TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch),
+                   XDG_CACHE_HOME=str(tool_cache), PIP_CACHE_DIR=str(pip_cache))
     # A compiler/configuration change must not silently reuse CMake's old compiler.
     settings = {key: target.get(key) for key in
                 ('env', 'path_prepend', 'cmake', 'ctest', 'configure_args', 'expect')}
@@ -398,23 +477,45 @@ def execute(request, result):
                 args.append('-DCMAKE_TRY_COMPILE_CONFIGURATION=' + configuration)
             if (source / '_gci_deps').is_dir():
                 args.append('-DGYLDAN_DEPENDENCY_ROOT=' + str(source / '_gci_deps'))
-            command(args, source, env, deadline)
-            metadata = compiler_metadata(build)
-            emit('COMPILER ' + json.dumps(metadata))
-            verify_environment(metadata, target.get('expect', {}))
             jobs = int(target.get('build_jobs', 2))
             if jobs < 1:
                 raise ValueError('build_jobs must be positive')
-            command([cmake, '--build', build, '--config', configuration,
-                     '--parallel', str(jobs)], source, env, deadline)
-            command([ctest, '--test-dir', build, '--build-config', configuration,
-                     '--output-on-failure', '--no-tests=error', '--parallel', str(jobs),
-                     '--output-junit', str(build / 'gci-tests.xml')], source, env, deadline)
+            with build_slot(root, required_mount, deadline):
+                command(args, source, env, deadline)
+                metadata = compiler_metadata(build)
+                emit('COMPILER ' + json.dumps(metadata))
+                verify_environment(metadata, target.get('expect', {}))
+                command([cmake, '--build', build, '--config', configuration,
+                         '--parallel', str(jobs)], source, env, deadline)
+            test_args = [ctest, '--test-dir', build, '--build-config', configuration,
+                         '--output-on-failure', '--no-tests=error', '--parallel', str(jobs)]
+            preset_result = {'name': preset, 'compiler': metadata, 'status': 'passed'}
+            if environments:
+                preset_result['test_environments'] = []
+                for name, settings in environments.items():
+                    junit = build / ('gci-tests-' + name + '.xml')
+                    run = {'name': name, 'status': 'failed', 'expected_filesystem': settings['filesystem']}
+                    preset_result['test_environments'].append(run)
+                    emit('TEST ENVIRONMENT ' + preset + '/' + name)
+                    try:
+                        junit.unlink(missing_ok=True)
+                        run_fixture_tests(test_args + ['--output-junit', str(junit)],
+                                          source, env, deadline, settings, run, junit)
+                        run['status'] = 'passed'
+                    except (ValueError, OSError, subprocess.SubprocessError) as error:
+                        run['error'] = str(error)
+                        preset_result['status'] = 'failed'
+                        emit('ERROR ' + preset + '/' + name + ': ' + str(error))
+                    if junit.is_file():
+                        run['junit'] = str(junit)
+            else:
+                command(test_args + ['--output-junit', str(build / 'gci-tests.xml')], source, env, deadline)
+            result['presets'].append(preset_result)
             if target.get('install', True):
                 command([cmake, '--install', build, '--config', configuration,
                          '--prefix', cache / 'install' / preset / request['snapshot']], source, env, deadline)
-            result['presets'].append({'name': preset, 'compiler': metadata, 'status': 'passed'})
-        result['status'] = 'passed'
+        result['status'] = ('passed' if all(row['status'] == 'passed' for row in result['presets'])
+                            else 'failed')
     finally:
         (lock / 'owner.json').unlink(missing_ok=True)
         lock.rmdir()

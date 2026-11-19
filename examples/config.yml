@@ -13,6 +13,12 @@ platforms:
   rpi:
     host: pi.example
     login: {user: YOUR_LOGIN, port: 22}
+    cache: /mnt/work/.gci/cache
+    build_mount: /mnt/work
+    build_jobs: 2
+    test_environments:
+      xfs: {fixture_root: /mnt/work/.gci/fixtures, filesystem: xfs}
+      btrfs: {fixture_root: /mnt/lab/.gci/fixtures, filesystem: btrfs}
     # Optional login fields: identity_file: ~/.ssh/id_ed25519, proxy_jump: jump-alias
     environment:
       system: Linux
