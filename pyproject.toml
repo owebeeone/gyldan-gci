@@ -1,10 +1,12 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "gyldan-gci"
 version = "0.1.0"
+license = "GPL-3.0-only"
+license-files = ["LICENSE", "COPYRIGHT"]
 description = "Run CMake projects across local, SSH and WSL environments in parallel"
 readme = "README.md"
 requires-python = ">=3.9"
