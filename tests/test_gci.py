@@ -273,6 +273,40 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(unchanged.stat().st_mtime_ns, timestamp)
         self.assertFalse((cache / 'source/new file.txt').exists())
 
+    def test_worker_retry_removes_files_claimed_before_an_interruption(self):
+        archive = self.root / 'source.tar.gz'
+        cache = self.root / 'cache'
+        cache.mkdir()
+        orphan = cache / 'source/partial.cpp'
+
+        def sync():
+            digest, _ = gci.snapshot(self.repo, archive)
+            with archive.open('rb') as source, mock.patch.object(
+                worker.sys, 'stdin', mock.Mock(buffer=source)
+            ):
+                return worker.stage_source(cache, digest)
+
+        source = sync()
+        untouched = source / 'tracked.txt'
+        timestamp = untouched.stat().st_mtime_ns
+        extra = self.repo / orphan.name
+        extra.write_text('int partial;', encoding='utf-8')
+        replace = os.replace
+
+        def interrupt_after_move(old, new):
+            replace(old, new)
+            if Path(new) == orphan:
+                raise OSError('interrupted source update')
+
+        with mock.patch.object(worker.os, 'replace', side_effect=interrupt_after_move):
+            with self.assertRaisesRegex(OSError, 'interrupted source update'):
+                sync()
+        self.assertTrue(orphan.is_file())
+        extra.unlink()
+        sync()
+        self.assertFalse(orphan.exists())
+        self.assertEqual(untouched.stat().st_mtime_ns, timestamp)
+
     def test_worker_rejects_tampered_payload_before_updating_source(self):
         archive = self.root / 'source.tar.gz'
         digest, _ = gci.snapshot(self.repo, archive)

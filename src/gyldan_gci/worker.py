@@ -123,6 +123,12 @@ def safe_path(base, name):
     return path
 
 
+def write_cache_manifest(path, manifest):
+    temporary = path.with_suffix('.json.new')
+    temporary.write_text(json.dumps(manifest, sort_keys=True), encoding='utf-8')
+    temporary.replace(path)
+
+
 def stage_source(cache, expected_hash):
     """Validate every payload before synchronizing our owned source tree."""
     with tempfile.TemporaryDirectory(prefix='incoming-', dir=cache) as temporary:
@@ -166,7 +172,11 @@ def stage_source(cache, expected_hash):
         source.mkdir(exist_ok=True)
         previous_file = cache / 'manifest.json'
         previous = json.loads(previous_file.read_text(encoding='utf-8')) if previous_file.exists() else {}
-        # Remove only files owned by our previous source manifest, never host directories.
+        # Claim incoming paths before moving bytes into the live tree. An
+        # interrupted run then leaves enough ownership information for retry.
+        if set(manifest) - set(previous):
+            write_cache_manifest(previous_file, previous | manifest)
+        # Remove only files claimed by our cache, never host directories.
         for name in set(previous) - set(manifest):
             destination = safe_path(source, name)
             if destination.is_file():
@@ -190,9 +200,7 @@ def stage_source(cache, expected_hash):
             if os.name != 'nt':
                 destination.chmod(item['mode'])
             changed += 1
-        temporary_manifest = cache / 'manifest.json.new'
-        temporary_manifest.write_text(json.dumps(manifest, sort_keys=True), encoding='utf-8')
-        temporary_manifest.replace(previous_file)
+        write_cache_manifest(previous_file, manifest)
         emit('SOURCE ' + str(len(manifest)) + ' files, ' + str(changed) + ' changed')
         return source
 
